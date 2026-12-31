@@ -1,0 +1,28 @@
+{
+ "registered": "2026-12-03 16:10 (local), before any joint-update run of the synchronous job",
+ "what": "One update of the synchronous job on d1000 (seed 42; global batch 5120 = 16 ranks x 20 micro-batches x 16 samples, or 8 ranks x 40 x 16 on one node) against ONE process that takes the same 320 micro-batches in the same order with loss / 320 and the same per-micro-batch seeds (scripts/train_sync.py, --accum 320).",
+ "same_by_construction": [
+  "the sample keys of every micro-batch, in order, and which of them are mirrored (data/sync_order.py)",
+  "noise, timesteps and dropout masks: seeded with (seed, global micro-batch number) before each forward pass",
+  "the initial weights (seed 42 on every rank; checked over the ranks before the first update)",
+  "the learning rate of the update and the loss formula (tail weight 0, prev-chunk inpainting)"
+ ],
+ "tolerances": {
+  "micro_loss_abs_max": 1e-5,
+  "grad_abs_max_over_grad_abs_max": 1e-4,
+  "grad_norm_rel": 1e-5,
+  "param_abs_max": 1e-6,
+  "param_abs_max_over_lr": 1e-3
+ },
+ "notes_on_tolerances": "The reference sums 320 micro-batch gradients on one device; the job sums 20 on each of 16 devices and averages the 16 (DDP). Floating-point sums in different orders differ at about 1e-7 relative per element; the registered limits are 1e-4 for the clipped gradient and 1e-6 absolute (1e-3 of the first step, whose size is about the learning rate 1e-3) for the weights after the optimizer step.",
+ "noise_floor": "The single-process reference runs twice from the same state; the larger difference between the two references is the floor of each measure. A comparison passes when it is within its tolerance AND within 10 times the floor; both numbers are reported.",
+ "covers": "The compared update's 5120 windows by category, counted from the keys and the plan: clear left / clear right, near left / near right, cold-start windows, windows that run past the end of their episode (a tail). ops/sync5k_compare.py joint prints the counts; an update without any window of a category is said so.",
+ "discrete": {
+  "keys_sha256": "equal",
+  "mirrored": "equal",
+  "lr": "equal",
+  "stepped": "equal",
+  "grad_norm_by_rank": "equal within grad_norm_rel on every rank of the job",
+  "micro_ranges": "each rank's micro-batches are its share of the update (u*W*A + r*A .. + A-1)"
+ }
+}

@@ -1,0 +1,2351 @@
+diff --git a/datagen/motion_gen/generate_sit_traj.py b/datagen/motion_gen/generate_sit_traj.py
+index d376e34..7ee5790 100644
+--- a/datagen/motion_gen/generate_sit_traj.py
++++ b/datagen/motion_gen/generate_sit_traj.py
+@@ -72,6 +72,18 @@ def main():
+     )
+     ap.add_argument("--tier", default="industry", help="motion_check tier for the gate (academic / industry / strict)")
+     ap.add_argument("--steps", type=int, default=200, help="Kimodo denoising steps per segment")
++    ap.add_argument(
++        "--turn-steps",
++        type=int,
++        default=-1,
++        help="per-segment override: TURN denoising steps (-1 = follow --steps)",
++    )
++    ap.add_argument(
++        "--sit-steps",
++        type=int,
++        default=-1,
++        help="per-segment override: SIT denoising steps (-1 = follow --steps)",
++    )
+     ap.add_argument("--device", default=None, help="torch device (default: cuda if available)")
+     ap.add_argument("--shard-id", type=int, default=0, help="gen shard index; episode ids are shard_id*1000 + i")
+     ap.add_argument("--max-resample", type=int, default=40, help="seed retries when a seed yields no valid approach")
+@@ -166,7 +178,14 @@ def main():
+         help="rank walk candidates by (hard failures, -score) only",
+     )
+     ap.add_argument("--out", default="/tmp/sit_syn", help="output dir; episodes are written to <out>/episode_<gid>/")
++    ap.add_argument(
++        "--local-eps",
++        default=None,
++        help="comma-separated local episode indices to generate (default: range(--n)); the episode ids and "
++        "the per-episode seeds are unchanged, so episodes can be run one per process",
++    )
+     a = ap.parse_args()
++    local_eps = sorted({int(x) for x in a.local_eps.split(",") if x.strip()}) if a.local_eps else list(range(a.n))
+     os.makedirs(a.out, exist_ok=True)
+     os.environ["TURN_PIN_START"] = "1" if a.turn_pin_start else "0"
+     global _RANK_BY_SKATE
+@@ -188,7 +207,7 @@ def main():
+     gen_ctx = _init_kimodo(a)
+ 
+     n_done = 0
+-    for local_ep in range(a.n):
++    for local_ep in local_eps:
+         gid = a.shard_id * 1000 + local_ep
+         ep_dir = os.path.join(a.out, f"episode_{gid:04d}")
+         if (
+@@ -247,7 +266,7 @@ def main():
+         )
+         n_done += 1
+ 
+-    print(f"[sit] SHARD {a.shard_id} DONE ({n_done}/{a.n} eps) -> {a.out}", flush=True)
++    print(f"[sit] SHARD {a.shard_id} DONE ({n_done}/{len(local_eps)} eps) -> {a.out}", flush=True)
+     if gen_ctx is not None and gen_ctx.get("pool") is not None:
+         gen_ctx["pool"].shutdown(wait=True)
+     sys.stdout.flush()
+@@ -416,7 +435,7 @@ def _generate_gated(ctx, a, seg_plan, spec, kf, gid, scene_id):
+                 turn_end,
+                 s,
+                 dev,
+-                a.steps,
++                a.turn_steps if getattr(a, "turn_steps", -1) > 0 else a.steps,
+                 turn_mode=turn_mode,
+             )
+             cat = np.concatenate([walk, turn], axis=0)
+@@ -455,7 +474,7 @@ def _generate_gated(ctx, a, seg_plan, spec, kf, gid, scene_id):
+                 seated_kf,
+                 s,
+                 dev,
+-                a.steps,
++                a.sit_steps if getattr(a, "sit_steps", -1) > 0 else a.steps,
+                 turn_mode="fullbody",
+             )
+             cat = np.concatenate([walk, turn, sit], axis=0)
+@@ -504,6 +523,9 @@ def _generate_gated(ctx, a, seg_plan, spec, kf, gid, scene_id):
+         "rounds_used": rec["walk_rounds"],
+         "sit_nf": int(a.sit_nf),
+         "seam_k": int(a.seam_k),
++        "steps": int(a.steps),
++        "turn_steps": int(a.turn_steps) if getattr(a, "turn_steps", -1) > 0 else int(a.steps),
++        "sit_steps": int(a.sit_steps) if getattr(a, "sit_steps", -1) > 0 else int(a.steps),
+         "turn_nf": int(len(turn)),
+         "turn_constraint": turn_mode,
+         "turn_end_back_cm": float(a.turn_end_back_cm),
+diff --git a/datagen/scene_gen/blender_util.py b/datagen/scene_gen/blender_util.py
+index 6abe602..ef347c9 100644
+--- a/datagen/scene_gen/blender_util.py
++++ b/datagen/scene_gen/blender_util.py
+@@ -42,8 +42,11 @@ def cycles_gpu(sc, log):
+             except Exception:
+                 pass
+         prefs.get_devices()
++        # the CPU is in this list too: leave it off when there is a GPU, as the docstring says (2026-12-02, local
++        # change; on an 8-core host the CPU share of the samples is the slow tail and starves the other steps)
++        gpus = [d for d in prefs.devices if d.type != "CPU"]
+         for d in prefs.devices:
+-            d.use = True
++            d.use = not gpus or d.type != "CPU"
+         sc.cycles.device = "GPU"
+     except Exception as e:
+         log(f"GPU skip: {e}")
+diff --git a/generator/configs/config.py b/generator/configs/config.py
+index e32c2af..503692f 100644
+--- a/generator/configs/config.py
++++ b/generator/configs/config.py
+@@ -58,6 +58,16 @@ class DataConfig:
+     # when the model inpaints the prev_chunk prefix.
+     cold_start_augment: bool = False
+ 
++    # One sign convention for the pelvis quaternions of every window (w >= 0 at the first frame,
++    # then continuous): the regression target no longer averages q and -q of the same rotation.
++    # Applied where every window is normalized, targets and the inference prefix alike.
++    quat_sign_canon: bool = False
++
++    # With cache_frames, map the frame tensors instead of reading them into memory, so that the
++    # training processes of one machine share a single copy. Same values; memory no longer grows
++    # with the number of processes.
++    frames_mmap: bool = False
++
+ 
+ @dataclass
+ class ModelConfig:
+@@ -112,6 +122,11 @@ class TrainingConfig:
+     # Epochs and batches
+     num_epochs: int = 100
+     accumulation_steps: int = 1
++    # Update-level budget (0 = epoch-based). Equal-budget contrasts across
++    # dataset sizes: the LR schedule runs in update units when set.
++    max_updates: int = 0
++    # Mid-run snapshots at these successful-update counts.
++    snapshot_updates: tuple = ()
+ 
+     # Optimizer
+     learning_rate: float = 1e-4
+diff --git a/generator/data/dataset.py b/generator/data/dataset.py
+index 280a7d4..3e7ef26 100644
+--- a/generator/data/dataset.py
++++ b/generator/data/dataset.py
+@@ -124,6 +124,8 @@ class MotionDataset(Dataset):
+         prev_chunk_frames: int = 15,
+         cold_start_augment: bool = False,
+         fit_normalizer: bool = True,
++        quat_sign_canon: bool = False,
++        frames_mmap: bool = False,
+     ):
+         """
+         Initialize MotionDataset.
+@@ -147,6 +149,13 @@ class MotionDataset(Dataset):
+             fit_normalizer: Fit the motion normalizer here (when
+                 normalize_motion). False leaves it unset for the caller to supply
+                 via set_normalizer() (distributed ranks receive rank 0's fit).
++            quat_sign_canon: Put the pelvis quaternions of every normalized window under one
++                sign convention (data.transforms.canonicalize_quat_sign); the flag is set on the
++                normalizer, so it reaches every sample and travels inside the checkpoint.
++            frames_mmap: With cache_frames, map the frame tensors instead of reading them into memory:
++                the processes of one machine then share a single copy through the page cache. The
++                values are the same; what changes is that the memory does not grow with the number
++                of training processes.
+         """
+         # The dataset's S3 URI, or None for a local dataset; local_dir is where
+         # its files are read from (data_dir itself, or the S3 dataset's cache).
+@@ -161,6 +170,8 @@ class MotionDataset(Dataset):
+         self.cache_frames = cache_frames
+         self.prev_chunk_frames = prev_chunk_frames
+         self.cold_start_augment = cold_start_augment
++        self.quat_sign_canon = quat_sign_canon
++        self.frames_mmap = frames_mmap
+ 
+         if self.s3_uri:
+             self._download_metadata()
+@@ -325,6 +336,7 @@ class MotionDataset(Dataset):
+         all_trajectories = np.stack(all_trajectories)
+         self.normalizer = MotionNormalizer()
+         self.normalizer.fit(all_trajectories)
++        self.normalizer.quat_sign_canon = bool(self.quat_sign_canon)
+ 
+         # Free parquet cache (files stay on disk for other ranks to read)
+         self._parquet_cache.clear()
+@@ -358,6 +370,14 @@ class MotionDataset(Dataset):
+             data, start_frame, cold_k, self.trajectory_length, self.prev_chunk_frames
+         )
+ 
++    def _real_len(self, data: Any, start_frame: int, cold_k: int) -> int:
++        """Leading real frames of a sample window (what _extract_sample_trajectory
++        returns; the rest repeats the episode's last frame)."""
++        from .traj_extract import JOINT_KEY, sample_real_length
++        return sample_real_length(
++            len(data[JOINT_KEY]), start_frame, cold_k, self.trajectory_length, self.prev_chunk_frames
++        )
++
+     def _ensure_frames_extracted(self):
+         """Extract video frames to .pt files if not already done.
+ 
+@@ -406,7 +426,7 @@ class MotionDataset(Dataset):
+         for ep_idx in episode_indices:
+             pt_path = frames_dir / f"episode_{ep_idx:06d}.pt"
+             self._episode_frames[ep_idx] = torch.load(
+-                pt_path, map_location="cpu", weights_only=True,
++                pt_path, map_location="cpu", weights_only=True, mmap=self.frames_mmap,
+             )
+         print(f"Frames loaded: {len(self._episode_frames)} episodes")
+ 
+@@ -546,6 +566,8 @@ class MotionDataset(Dataset):
+             "trajectory": trajectory,            # [T, 36]
+             "episode_idx": ep_idx,
+             "frame_idx": start_frame,
++            # Leading real frames; [real_len, T) repeat the last frame (loss weighting).
++            "real_len": self._real_len(df, start_frame, cold_k),
+         }
+ 
+     def get_normalizer(self):
+@@ -596,6 +618,7 @@ def collate_fn(batch: List[Dict]) -> Dict[str, Any]:
+     trajectory = torch.stack([item["trajectory"] for item in batch])
+     episode_idx = torch.tensor([item["episode_idx"] for item in batch])
+     frame_idx = torch.tensor([item["frame_idx"] for item in batch])
++    real_len = torch.tensor([item["real_len"] for item in batch])
+ 
+     return {
+         "rgb": torch.stack([item["rgb"] for item in batch]),
+@@ -603,6 +626,7 @@ def collate_fn(batch: List[Dict]) -> Dict[str, Any]:
+         "trajectory": trajectory,
+         "episode_idx": episode_idx,
+         "frame_idx": frame_idx,
++        "real_len": real_len,
+     }
+ 
+ 
+@@ -620,7 +644,7 @@ def _share_normalizer(dataset: MotionDataset, timeout_s: int = 4 * 3600):
+     key = "halo_motion_normalizer"
+     if dist.get_rank() == 0:
+         stats = dataset.get_normalizer().state_dict()
+-        store.set(key, json.dumps({k: v.tolist() for k, v in stats.items()}))
++        store.set(key, json.dumps({k: (v.tolist() if hasattr(v, "tolist") else v) for k, v in stats.items()}))
+         return
+     t0 = time.time()
+     while not store.check([key]):
+@@ -635,6 +659,27 @@ def _share_normalizer(dataset: MotionDataset, timeout_s: int = 4 * 3600):
+     dataset.set_normalizer(normalizer)
+ 
+ 
++class _RecordingBatchSampler:
++    """Yields pre-registered batches in the given order and logs every batch it yielded.
++
++    Used by paired controls whose sample order is fixed before the run
++    (``sample_manifest``): no sampler, no shuffle. ``yielded`` lets the caller
++    hash the keys the trainer actually consumed.
++    """
++
++    def __init__(self, batches):
++        self.batches = [list(b) for b in batches]
++        self.yielded = []
++
++    def __iter__(self):
++        for b in self.batches:
++            self.yielded.append(list(b))
++            yield b
++
++    def __len__(self):
++        return len(self.batches)
++
++
+ def create_data_loaders(
+     data_dir: str,
+     batch_size: int = 32,
+@@ -651,6 +696,11 @@ def create_data_loaders(
+     max_episodes: int = 0,
+     prev_chunk_frames: int = 15,
+     cold_start_augment: bool = False,
++    train_episodes=None,
++    val_episodes=None,
++    sample_manifest=None,
++    quat_sign_canon: bool = False,
++    frames_mmap: bool = False,
+ ):
+     """
+     Create training and validation data loaders.
+@@ -676,7 +726,11 @@ def create_data_loaders(
+             0 = no streaming
+ 
+     Returns:
+-        Tuple of (train_loader, val_loader)
++        Tuple of (train_loader, val_loader). With ``sample_manifest`` (list of
++        batches of LOCAL train_dataset indices, yielded in that order with no
++        shuffle — paired, pre-registered sample orders; local, single-process
++        data only), the train loader yields exactly those batches and the val
++        loader is None.
+     """
+     import torch.distributed as dist
+     from torch.utils.data import DataLoader, random_split
+@@ -704,6 +758,8 @@ def create_data_loaders(
+         max_episodes=max_episodes,
+         prev_chunk_frames=prev_chunk_frames,
+         cold_start_augment=cold_start_augment,
++        quat_sign_canon=quat_sign_canon,
++        frames_mmap=frames_mmap,
+     )
+ 
+     # When distributed, each NODE's local-rank-0 prepares that node's local
+@@ -741,16 +797,35 @@ def create_data_loaders(
+     else:
+         full_dataset = MotionDataset(**dataset_kwargs)
+ 
+-    # Split into train/val
+-    total_samples = len(full_dataset)
+-    train_size = int(total_samples * train_split)
+-    val_size = total_samples - train_size
+-
+-    train_dataset, val_dataset = random_split(
+-        full_dataset,
+-        [train_size, val_size],
+-        generator=torch.Generator().manual_seed(42),
+-    )
++    # Split by SOURCE EPISODE, before windowing: every window and cold-start
++    # augmentation of an episode inherits its episode's side. A window-level
++    # random_split puts near-identical overlapping windows on both sides and
++    # overstates generalization. Episode 0 is reserved for open-loop eval
++    # (eval_every replays it) and joins neither side.
++    # train_episodes/val_episodes (explicit ID lists) override the random
++    # split: for smoke runs on a 1-episode dataset the 0.9 fraction floors to
++    # 0 training episodes, and single-candidate debugging needs an explicit
++    # assignment rather than a sampled one.
++    if train_episodes is not None or val_episodes is not None:
++        train_ep_set = set(train_episodes or [])
++        val_ep_set = set(val_episodes or [])
++    else:
++        ep_ids = sorted({s[0] for s in full_dataset.samples})
++        trainable_eps = [e for e in ep_ids if e != 0]
++        perm = torch.randperm(len(trainable_eps), generator=torch.Generator().manual_seed(42)).tolist()
++        n_train_eps = int(len(trainable_eps) * train_split)
++        train_ep_set = {trainable_eps[i] for i in perm[:n_train_eps]}
++        val_ep_set = {trainable_eps[i] for i in perm[n_train_eps:]}
++    assert not (train_ep_set & val_ep_set), "episode split leakage"
++    train_dataset = torch.utils.data.Subset(
++        full_dataset, [i for i, s in enumerate(full_dataset.samples) if s[0] in train_ep_set])
++    val_dataset = torch.utils.data.Subset(
++        full_dataset, [i for i, s in enumerate(full_dataset.samples) if s[0] in val_ep_set])
++    if int(os.environ.get("LOCAL_RANK", 0)) == 0:
++        (root / "episode_split.json").write_text(json.dumps(
++            {"train_episodes": sorted(train_ep_set), "val_episodes": sorted(val_ep_set),
++             "reserved_eval_episodes": [0], "train_split": train_split, "seed": 42,
++             "explicit_override": train_episodes is not None or val_episodes is not None}, indent=1))
+ 
+     # Streamed S3 dataset: one chunk of episodes in RAM at a time
+     if streaming:
+@@ -777,6 +852,19 @@ def create_data_loaders(
+     if cache_frames:
+         num_workers = 0
+ 
++    # Pre-registered sample order (paired controls): batches of local indices,
++    # yielded as given — no sampler and no second shuffle.
++    if sample_manifest is not None:
++        if distributed or streaming:
++            raise ValueError("sample_manifest requires local, single-process data.")
++        return DataLoader(
++            train_dataset,
++            batch_sampler=_RecordingBatchSampler(sample_manifest),
++            num_workers=num_workers,
++            pin_memory=pin_memory,
++            collate_fn=collate_fn,
++        ), None
++
+     # Use DistributedSampler for multi-GPU training
+     train_sampler = DistributedSampler(train_dataset, shuffle=True) if distributed else None
+     val_sampler = DistributedSampler(val_dataset, shuffle=False) if distributed else None
+@@ -791,14 +879,19 @@ def create_data_loaders(
+         collate_fn=collate_fn,
+     )
+ 
+-    val_loader = DataLoader(
+-        val_dataset,
+-        batch_size=batch_size,
+-        shuffle=False,
+-        sampler=val_sampler,
+-        num_workers=num_workers,
+-        pin_memory=pin_memory,
+-        collate_fn=collate_fn,
+-    )
++    # An empty val episode set must yield val_loader=None, not an empty
++    # DataLoader: the trainer's epoch-end validation divides by the number of
++    # val batches and an empty loader raises ZeroDivisionError after the epoch.
++    val_loader = None
++    if len(val_dataset.indices) > 0:
++        val_loader = DataLoader(
++            val_dataset,
++            batch_size=batch_size,
++            shuffle=False,
++            sampler=val_sampler,
++            num_workers=num_workers,
++            pin_memory=pin_memory,
++            collate_fn=collate_fn,
++        )
+ 
+     return train_loader, val_loader
+diff --git a/generator/data/traj_extract.py b/generator/data/traj_extract.py
+index 6d3f5e2..309816f 100644
+--- a/generator/data/traj_extract.py
++++ b/generator/data/traj_extract.py
+@@ -128,3 +128,22 @@ def extract_sample_trajectory_vectorized(
+         torch.arange(trajectory_length, dtype=torch.long) - shift, min=0
+     )
+     return base[idx]
++
++
++def sample_real_length(
++    episode_length: int,
++    start_frame: int,
++    cold_k: int,
++    trajectory_length: int,
++    prev_chunk_frames: int,
++) -> int:
++    """Leading positions of ``extract_sample_trajectory_vectorized``'s window that are
++    real frames; positions ``[real, T)`` are copies of the episode's last frame.
++
++    A normal window has ``min(T, L - start)`` real frames. A cold-start window puts
++    ``prev_chunk_frames - cold_k`` held copies of frame 0 ahead of the plan, so the
++    plan ends that many positions later.
++    """
++    if cold_k < 0:
++        return min(trajectory_length, max(episode_length - start_frame, 0))
++    return min(trajectory_length, episode_length + prev_chunk_frames - cold_k)
+diff --git a/generator/data/transforms.py b/generator/data/transforms.py
+index 581f540..722972b 100644
+--- a/generator/data/transforms.py
++++ b/generator/data/transforms.py
+@@ -16,12 +16,48 @@ import numpy as np
+ # ── Quaternion utilities ([w, x, y, z] convention) ─────────────────────────
+ 
+ 
++def canonicalize_quat_sign(q: torch.Tensor) -> torch.Tensor:
++    """One sign convention for a window of [w, x, y, z] quaternions (time axis -2, four components last).
++
++    q and -q are the same rotation and the stored sign is arbitrary. Frame 0 takes the side with w >= 0
++    (w exactly 0: the component of largest absolute value positive, ties by column order). Frame t then
++    takes the side whose dot product with the previous canonical frame is >= 0; an exactly zero dot
++    product falls back to the frame-0 rule. The rule is causal, so a prefix canonicalizes exactly like
++    the same frames of the whole window, and whatever signs the frames are stored with, the output is
++    the same.
++    """
++    def first(frame):                                     # [..., 4] -> [...] one sign per frame
++        w = frame[..., 0]
++        zero = w == 0
++        if not bool(zero.any()):
++            return torch.sign(w)
++        col = frame[zero].abs().argmax(dim=-1)            # first of equal maxima: column order
++        return torch.sign(w).masked_scatter(zero, torch.sign(frame[zero].gather(1, col[:, None]).squeeze(1)))
++
++    if q.shape[-2] == 0:
++        return q
++    s = torch.empty_like(q[..., 0])
++    s[..., 0] = first(q[..., 0, :])
++    if q.shape[-2] > 1:
++        d = torch.sign((q[..., 1:, :] * q[..., :-1, :]).sum(-1))
++        zero = d == 0
++        if not bool(zero.any()):
++            s[..., 1:] = s[..., 0:1] * torch.cumprod(d, dim=-1)
++        else:
++            for t in range(1, q.shape[-2]):
++                s[..., t] = torch.where(zero[..., t - 1], first(q[..., t, :]), s[..., t - 1] * d[..., t - 1])
++    return q * s.unsqueeze(-1)
++
++
+ class MotionNormalizer:
+     """
+     Normalize and denormalize motion trajectories.
+ 
+     Computes statistics from training data and applies z-score normalization.
+-    Quaternions are not normalized (they're already unit quaternions).
++    Quaternions are not normalized (they're already unit quaternions). With ``quat_sign_canon`` the
++    pelvis quaternions (32:36, wxyz) of every normalized window are first put under one sign
++    convention (``canonicalize_quat_sign``); training targets and the prev_chunk prefix a model is
++    given at inference both pass through here. The flag travels inside the checkpoint.
+     """
+ 
+     def __init__(
+@@ -30,11 +66,13 @@ class MotionNormalizer:
+         joint_std: Optional[np.ndarray] = None,
+         pelvis_pos_mean: Optional[np.ndarray] = None,
+         pelvis_pos_std: Optional[np.ndarray] = None,
++        quat_sign_canon: bool = False,
+     ):
+         self.joint_mean = joint_mean
+         self.joint_std = joint_std
+         self.pelvis_pos_mean = pelvis_pos_mean
+         self.pelvis_pos_std = pelvis_pos_std
++        self.quat_sign_canon = bool(quat_sign_canon)
+         self._fitted = joint_mean is not None
+ 
+     def fit(self, trajectories: np.ndarray):
+@@ -88,7 +126,10 @@ class MotionNormalizer:
+         # Normalize pelvis position
+         out[..., 29:32] = (out[..., 29:32] - pelvis_pos_mean) / pelvis_pos_std
+ 
+-        # Quaternions unchanged (32:36)
++        # Quaternions (32:36): values unchanged, optionally one sign convention per window
++        if self.quat_sign_canon:
++            out[..., 32:36] = canonicalize_quat_sign(out[..., 32:36])
++
+         return out
+ 
+     def denormalize(self, trajectory: torch.Tensor) -> torch.Tensor:
+@@ -128,6 +169,7 @@ class MotionNormalizer:
+             'joint_std': self.joint_std,
+             'pelvis_pos_mean': self.pelvis_pos_mean,
+             'pelvis_pos_std': self.pelvis_pos_std,
++            'quat_sign_canon': bool(self.quat_sign_canon),
+         }
+ 
+     def load_state_dict(self, state_dict: Dict[str, np.ndarray]):
+@@ -136,6 +178,7 @@ class MotionNormalizer:
+         self.joint_std = state_dict['joint_std']
+         self.pelvis_pos_mean = state_dict['pelvis_pos_mean']
+         self.pelvis_pos_std = state_dict['pelvis_pos_std']
++        self.quat_sign_canon = bool(state_dict.get('quat_sign_canon', False))   # absent before R25
+         self._fitted = True
+ 
+ 
+diff --git a/generator/models/motion_generator.py b/generator/models/motion_generator.py
+index 51a55a5..5298abf 100644
+--- a/generator/models/motion_generator.py
++++ b/generator/models/motion_generator.py
+@@ -249,6 +249,7 @@ class MotionGenerator(nn.Module):
+         rgb: torch.Tensor,
+         language: List[str],
+         prev_chunk: Optional[torch.Tensor] = None,
++        initial_noise: Optional[torch.Tensor] = None,
+     ) -> torch.Tensor:
+         """
+         Simple prediction interface.
+@@ -287,11 +288,16 @@ class MotionGenerator(nn.Module):
+             conditioning, cond_mask = self._vlm_tokens(*self.vlm_encoder(rgb, language))
+             conditioning = self._encode_conditioning(conditioning)
+ 
+-            # Euler integration from noise
+-            trajectory = torch.randn(
+-                B, self.config.trajectory_length, self.config.output_dim,
+-                device=rgb.device,
+-            )
++            # Euler integration from noise. initial_noise lets paired evaluations
++            # hand both models the SAME tensor (independent copies); None keeps
++            # the global-RNG draw.
++            if initial_noise is not None:
++                trajectory = initial_noise.to(device=rgb.device).clone()
++            else:
++                trajectory = torch.randn(
++                    B, self.config.trajectory_length, self.config.output_dim,
++                    device=rgb.device,
++                )
+             if do_inpaint:
+                 # Seed the known prefix with the clean prev_chunk so the
+                 # very first denoising step already sees it as context.
+diff --git a/generator/scripts/eval_openloop.py b/generator/scripts/eval_openloop.py
+index 9e16570..b1d2b01 100644
+--- a/generator/scripts/eval_openloop.py
++++ b/generator/scripts/eval_openloop.py
+@@ -467,6 +467,7 @@ def evaluate_episode(
+     training_to_mj,
+     trajectory_length=30,
+     max_start_frames=0,
++    skip_prefix_frames=None,
+ ):
+     """Run open-loop evaluation on all valid start frames of an episode."""
+     # One eval window per frame in the episode — matches training's
+@@ -490,6 +491,7 @@ def evaluate_episode(
+     all_ground_truths = []
+     gif_frames = []
+     metric_tracker = MetricTracker()
++    tail_tracker = MetricTracker()
+ 
+     # First pass: run inference and compute consistent window size for motion plan panel
+     print("Pass 1: Running inference and computing motion plan bounds...")
+@@ -528,6 +530,15 @@ def evaluate_episode(
+ 
+         metrics = compute_all_metrics(pred.unsqueeze(0), gt.unsqueeze(0))
+         metric_tracker.update(metrics, count=1)
++        # Tail metrics: from frame P onward the model has no GT-pinned prefix, so
++        # these are the actual prediction errors (the inpainted first P frames are
++        # exact copies of GT and dilute the full-window numbers).
++        P = model.prev_chunk_frames if model.inpaint_prev_chunk else 0
++        if skip_prefix_frames is not None:
++            P = max(P, skip_prefix_frames)
++        if P > 0 and pred.shape[0] > P:
++            tail_metrics = compute_all_metrics(pred[P:].unsqueeze(0), gt[P:].unsqueeze(0))
++            tail_tracker.update(tail_metrics, count=1)
+         mpjpe, pelvis_l2 = compute_frame_errors(pred, gt)
+ 
+         pred_abs_joints, pred_pelvis_pos, pred_pelvis_quat = pred_to_absolute(
+@@ -616,8 +627,9 @@ def evaluate_episode(
+ 
+     avg_metrics = metric_tracker.compute()
+     batch_metrics = compute_all_metrics(all_pred, all_gt)
++    tail_metrics = tail_tracker.compute() if tail_tracker._counts else {}
+ 
+-    return avg_metrics, batch_metrics, gif_frames
++    return avg_metrics, batch_metrics, gif_frames, tail_metrics
+ 
+ 
+ def save_gif(frames, output_path, fps=5):
+@@ -674,7 +686,7 @@ def save_mp4(frames, output_path, fps=5):
+         raise RuntimeError(f"ffmpeg failed: {stderr[-200:]}")
+ 
+ 
+-def print_and_save_metrics(avg_metrics, batch_metrics, episode_idx, language_cmd, output_dir):
++def print_and_save_metrics(avg_metrics, batch_metrics, episode_idx, language_cmd, output_dir, tail_metrics=None):
+     """Print metrics to console and save to JSON."""
+     print("\n" + "=" * 60)
+     print("Open-Loop Evaluation Results")
+@@ -689,6 +701,10 @@ def print_and_save_metrics(avg_metrics, batch_metrics, episode_idx, language_cmd
+     print("\nBatch Metrics:")
+     for name, value in sorted(batch_metrics.items()):
+         print(f"  {name:25s}: {value:.6f}")
++    if tail_metrics:
++        print("\nTail Metrics (beyond the GT-inpainted prefix):")
++        for name, value in sorted(tail_metrics.items()):
++            print(f"  {name:25s}: {value:.6f}")
+     print("=" * 60)
+ 
+     results = {
+@@ -696,6 +712,7 @@ def print_and_save_metrics(avg_metrics, batch_metrics, episode_idx, language_cmd
+         "language_command": language_cmd,
+         "avg_metrics": avg_metrics,
+         "batch_metrics": batch_metrics,
++        "tail_metrics": tail_metrics or {},
+     }
+     with open(output_dir / "metrics.json", "w") as f:
+         json.dump(results, f, indent=2)
+@@ -739,6 +756,12 @@ def main():
+              "(keeps in-training eval under the subprocess timeout on long "
+              "episodes). 0 = all frames (full coverage).",
+     )
++    parser.add_argument(
++        "--skip_prefix_frames", type=int, default=None,
++        help="Additionally report metrics over frames [skip_prefix_frames:], i.e. "
++        "beyond the GT-inpainted prev_chunk prefix (the prefix frames are exact "
++        "GT copies and dilute full-window metrics).",
++    )
+     parser.add_argument(
+         "--mjcf_path", type=str, default=DEFAULT_MJCF_PATH,
+         help="Path to MuJoCo scene XML for skeleton rendering",
+@@ -792,17 +815,19 @@ def main():
+     print(f"Episode length: {episode_length} frames")
+     print(f"Evaluating {num_valid} start frames")
+ 
+-    avg_metrics, batch_metrics, gif_frames = evaluate_episode(
++    avg_metrics, batch_metrics, gif_frames, tail_metrics = evaluate_episode(
+         model, data, video_path, language_cmd, episode_length,
+         image_transform, device, joint_names,
+         mj_model, mj_data, renderer, training_to_mj,
+         trajectory_length=traj_len,
+         max_start_frames=args.max_start_frames,
++        skip_prefix_frames=args.skip_prefix_frames,
+     )
+ 
+     print_and_save_metrics(
+         avg_metrics, batch_metrics,
+         args.episode_idx, language_cmd, output_dir,
++        tail_metrics=tail_metrics,
+     )
+ 
+     print(f"\nSaving {len(gif_frames)} frames...")
+diff --git a/generator/scripts/train.py b/generator/scripts/train.py
+index 4e07bd4..6d07e17 100644
+--- a/generator/scripts/train.py
++++ b/generator/scripts/train.py
+@@ -13,7 +13,10 @@ Usage (run from generator/):
+ """
+ 
+ import argparse
++import hashlib
++import json
+ import sys
++import time
+ from pathlib import Path
+ import os
+ 
+@@ -40,6 +43,9 @@ def set_seed(seed: int):
+         torch.cuda.manual_seed_all(seed)
+         torch.backends.cudnn.deterministic = True
+         torch.backends.cudnn.benchmark = False
++    npu = getattr(torch, "npu", None)
++    if npu is not None and npu.is_available():
++        npu.manual_seed_all(seed)
+ 
+ 
+ def setup_distributed():
+@@ -55,6 +61,13 @@ def setup_distributed():
+     # collective. The default 600s NCCL watchdog aborts the job in that window
+     # on multi-node; 60 min absorbs it.
+     from datetime import timedelta
++    # 2026-12-03: Ascend NPUs through torch-npu's HCCL (the 16-card synchronous job of the second batch); CUDA keeps NCCL.
++    npu = getattr(torch, "npu", None)
++    if npu is not None and npu.is_available() and not torch.cuda.is_available():
++        dist.init_process_group(backend="hccl", timeout=timedelta(minutes=60))
++        local_rank = int(os.environ["LOCAL_RANK"])
++        npu.set_device(local_rank)
++        return True
+     dist.init_process_group(backend="nccl", timeout=timedelta(minutes=60))
+     local_rank = int(os.environ["LOCAL_RANK"])
+     torch.cuda.set_device(local_rank)
+@@ -86,8 +99,11 @@ def create_training_config(config: Config, args) -> dict:
+         "checkpoint_dir": config.training.checkpoint_dir,
+         "checkpoint_every": config.training.checkpoint_every,
+         "eval_every": config.training.eval_every,
++        "max_updates": getattr(config.training, "max_updates", 0),
++        "snapshot_updates": getattr(config.training, "snapshot_updates", ()),
+         "inpaint_prev_chunk": config.model.inpaint_prev_chunk,
+         "prev_chunk_frames": config.model.prev_chunk_frames,
++        "tail_loss_weight": getattr(args, "tail_loss_weight", None),
+         "config_path": args.config,
+         "eval_episode_idx": 0,
+         "use_wandb": args.wandb,
+@@ -96,6 +112,45 @@ def create_training_config(config: Config, args) -> dict:
+     }
+ 
+ 
++def sha256_file(path) -> str:
++    h = hashlib.sha256()
++    with open(path, "rb") as f:
++        for b in iter(lambda: f.read(1 << 20), b""):
++            h.update(b)
++    return h.hexdigest()
++
++
++def _tensor_bytes(t) -> bytes:
++    return t.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()
++
++
++def trainable_sha(model) -> str:
++    """SHA-256 over every trainable parameter (name + raw bytes), name-sorted."""
++    h = hashlib.sha256()
++    for n, p in sorted((n, p) for n, p in model.named_parameters() if p.requires_grad):
++        h.update(n.encode())
++        h.update(_tensor_bytes(p))
++    return h.hexdigest()
++
++
++def keys_sha(keys) -> str:
++    """SHA-256 over ordered (episode_id, start_frame, cold_k) keys, one 'ep/start/cold' per line."""
++    return hashlib.sha256("\n".join(f"{e}/{s}/{c}" for e, s, c in keys).encode()).hexdigest()
++
++
++def normalizer_sha(norm) -> str | None:
++    """SHA-256 over a MotionNormalizer's fitted statistics."""
++    if norm is None:
++        return None
++    h = hashlib.sha256()
++    for name in ("joint_mean", "joint_std", "pelvis_pos_mean", "pelvis_pos_std"):
++        a = getattr(norm, name, None)
++        h.update(name.encode())
++        if a is not None:
++            h.update(np.ascontiguousarray(a, dtype=np.float32).tobytes())
++    return h.hexdigest()
++
++
+ def main():
+     parser = argparse.ArgumentParser(description="Train generator")
+     parser.add_argument(
+@@ -121,7 +176,91 @@ def main():
+         default="generator",
+         help="W&B project name",
+     )
++    parser.add_argument(
++        "--train-episodes",
++        type=str,
++        default=None,
++        help="Comma-separated episode indices to train on (overrides train_split; "
++        "for smoke runs where the 0.9 fraction of 1 candidate floors to 0)",
++    )
++    parser.add_argument(
++        "--val-episodes",
++        type=str,
++        default=None,
++        help="Comma-separated validation episode indices (empty string = none)",
++    )
++    parser.add_argument(
++        "--eval-every",
++        type=int,
++        default=None,
++        help="Override config training.eval_every (0 disables periodic evaluation)",
++    )
++    parser.add_argument(
++        "--sample-manifest",
++        type=str,
++        default=None,
++        help="JSON with pre-registered 'batches_local' (local train-Subset indices); "
++        "the loader yields exactly these batches in order, no shuffle",
++    )
++    parser.add_argument(
++        "--arm",
++        type=str,
++        default=None,
++        help="Arm label written to <checkpoint_dir>/run_record.json (paired controls)",
++    )
++    parser.add_argument(
++        "--checkpoint-dir",
++        type=str,
++        default=None,
++        help="Override config training.checkpoint_dir",
++    )
++    parser.add_argument(
++        "--r16-fx",
++        type=str,
++        default=None,
++        help="R16 mirror-augmentation views dir (manifest.json, train_views.npz, dev_views.npz); "
++        "the loader then yields the R15 uniform order with flagged positions read from the cache",
++    )
++    parser.add_argument(
++        "--r16-view",
++        type=str,
++        default=None,
++        choices=("nominal", "mirrored"),
++        help="Which cached view the flagged positions use (paired arms)",
++    )
++    parser.add_argument(
++        "--r16-batch-size",
++        type=int,
++        default=2,
++        help="Positions per batch in the R16 order (2 = the original pairs); the yaml batch_size is ignored",
++    )
++    parser.add_argument(
++        "--r15-uniform-manifest",
++        type=str,
++        default=None,
++        help="R15 uniform manifest JSON holding the frozen ordered_keys (required with --r16-fx)",
++    )
++    parser.add_argument(
++        "--mirror-augment",
++        type=str,
++        default=None,
++        help="Mirror half of the training positions on the fly (data/mirror_augment.py): the value is the "
++             "tag of the hash rule that picks them; a sample manifest's own 'mirror_flags' list wins when present",
++    )
++    parser.add_argument(
++        "--tail-loss-weight",
++        type=float,
++        default=None,
++        help="Loss weight of the window positions past the episode end (copies of the "
++        "last frame); omitted = unweighted. The loss denominator is unchanged",
++    )
+     args = parser.parse_args()
++    manifest = json.load(open(args.sample_manifest)) if args.sample_manifest else None
++    if args.r16_fx and (manifest is not None or not args.r16_view or not args.r15_uniform_manifest):
++        sys.exit("--r16-fx needs --r16-view and --r15-uniform-manifest, and excludes --sample-manifest")
++    t_start = time.time()
++    train_eps = [int(x) for x in args.train_episodes.split(",") if x.strip()] if args.train_episodes is not None else None
++    val_eps = [int(x) for x in args.val_episodes.split(",") if x.strip()] if args.val_episodes is not None else None
+ 
+     # Distributed training setup (auto-detected from torchrun env vars)
+     is_distributed = setup_distributed()
+@@ -131,10 +270,16 @@ def main():
+ 
+     # Load configuration
+     config = load_config(args.config)
++    if args.eval_every is not None:
++        config.training.eval_every = args.eval_every
++    if args.checkpoint_dir is not None:
++        config.training.checkpoint_dir = args.checkpoint_dir
+ 
+     # Set device: use LOCAL_RANK when distributed, else respect --device or auto-detect
+     if is_distributed:
+-        config.device = f"cuda:{local_rank}"
++        npu = getattr(torch, "npu", None)
++        config.device = (f"npu:{local_rank}" if npu is not None and npu.is_available() and not torch.cuda.is_available()
++                         else f"cuda:{local_rank}")
+     elif args.device is not None:
+         config.device = args.device
+     elif config.device == "cuda" and not torch.cuda.is_available():
+@@ -188,9 +333,70 @@ def main():
+         prev_chunk_frames=config.model.prev_chunk_frames,
+         cold_start_augment=config.data.cold_start_augment,
+         cache_dir=config.data.cache_dir,
++        train_episodes=train_eps,
++        val_episodes=val_eps,
++        sample_manifest=manifest["batches_local"] if manifest else None,
++        quat_sign_canon=config.data.quat_sign_canon,
++        frames_mmap=config.data.frames_mmap,
+     )
++
++    # Resolve the dataset normalizer BEFORE any loader swap (R16 wraps the dataset
++    # in a replay view): predict() denormalizes with it and it travels inside the
++    # checkpoint, so a run that cannot attach it must stop here.
++    train_pool_samples = len(train_loader.dataset)
++    if hasattr(train_loader, 'underlying_dataset'):
++        dataset_normalizer = train_loader.underlying_dataset.get_normalizer()
++    elif hasattr(train_loader.dataset, 'dataset'):
++        dataset_normalizer = train_loader.dataset.dataset.get_normalizer()
++    else:
++        dataset_normalizer = getattr(train_loader.dataset, 'get_normalizer', lambda: None)()
++
++    # R16 paired mirror-augmentation arms: same 428 keys in the same order, the
++    # flagged positions from the frozen cache (see data/r16_views.py).
++    r16 = None
++    if args.r16_fx and not is_distributed:
++        from data.r16_views import make_r16_loader
++        r16 = make_r16_loader(train_loader, args.r16_fx, args.r16_view, args.r15_uniform_manifest,
++                              pin_memory=config.data.pin_memory, batch_size=args.r16_batch_size)
++        train_loader = r16["loader"]
++        if dataset_normalizer is not r16["replay"].normalizer:
++            raise RuntimeError("R16 replay and training dataset normalizers differ")
++        if is_main:
++            print(f"[r16] view={args.r16_view} positions={r16['prov']['positions']} "
++                  f"from_cache={r16['prov']['selected_positions']} mask={r16['prov']['mask_sha256'][:12]}",
++                  flush=True)
++    # On-the-fly mirroring of every second training position (the frozen R16 cache only covers three
++    # sources). The batch sampler is kept as it is, so the run record still reads what was consumed.
++    mirror = None
++    if args.mirror_augment and not is_distributed:
++        from torch.utils.data import DataLoader
++
++        from data.mirror_augment import MirrorAugment, mirror_flags
++
++        base = train_loader.dataset
++        flags = (list(manifest["mirror_flags"]) if manifest is not None and "mirror_flags" in manifest
++                 else mirror_flags(len(base), config.seed, args.mirror_augment))
++        augment = MirrorAugment(base, flags)
++        train_loader = DataLoader(
++            augment,
++            batch_sampler=train_loader.batch_sampler,
++            num_workers=0,
++            pin_memory=config.data.pin_memory,
++            collate_fn=train_loader.collate_fn,
++        )
++        mirror = {
++            "tag": args.mirror_augment,
++            "positions": len(flags),
++            "mirrored_positions": int(sum(flags)),
++            "flags_sha256": hashlib.sha256(bytes(flags)).hexdigest(),
++            "flags_from_manifest": manifest is not None and "mirror_flags" in manifest,
++        }
++        if is_main:
++            print(f"[mirror] {mirror['mirrored_positions']} of {mirror['positions']} positions mirrored on the fly "
++                  f"(tag {mirror['tag']}, flags from manifest: {mirror['flags_from_manifest']})", flush=True)
++
+     if is_main:
+-        print(f"Train samples: {len(train_loader.dataset)}")
++        print(f"Train samples: {len(train_loader.dataset)} (pool {train_pool_samples})")
+         if val_loader is not None:
+             print(f"Val samples: {len(val_loader.dataset)}")
+         else:
+@@ -203,20 +409,56 @@ def main():
+     model = MotionGenerator(model_config)
+ 
+     # Pass normalizer from dataset to model for denormalization in predict()
+-    if hasattr(train_loader, 'underlying_dataset'):
+-        normalizer = train_loader.underlying_dataset.get_normalizer()
+-    elif hasattr(train_loader.dataset, 'dataset'):
+-        normalizer = train_loader.dataset.dataset.get_normalizer()
+-    else:
+-        normalizer = getattr(train_loader.dataset, 'get_normalizer', lambda: None)()
+-    if normalizer is not None:
+-        model.normalizer = normalizer
++    if dataset_normalizer is not None:
++        model.normalizer = dataset_normalizer
++        if bool(getattr(dataset_normalizer, "quat_sign_canon", False)) != bool(config.data.quat_sign_canon):
++            raise RuntimeError("the dataset normalizer's quaternion sign convention differs from data.quat_sign_canon")
+         if is_main:
+             print("Motion normalizer attached to model")
++    elif config.data.normalize_motion:
++        raise RuntimeError(
++            "normalize_motion is on but no dataset normalizer was found; refusing to train "
++            "(the checkpoint could not denormalize its predictions)")
+ 
+     if is_main:
+         print(f"Model parameters: {model.get_num_params():,}")
+ 
++    # Paired-control provenance, fixed BEFORE the first update: the initial
++    # trainable weights and the normalizer must be identical across arms.
++    prov = None
++    if (manifest is not None or r16 is not None) and is_main:
++        prov = {
++            "arm": args.arm,
++            "config_path": args.config,
++            "config_sha256": sha256_file(args.config),
++            "manifest_path": args.sample_manifest,
++            "manifest_sha256": sha256_file(args.sample_manifest) if args.sample_manifest else None,
++            "expected_ordered_keys_sha256": (manifest.get("ordered_keys_sha256_expected") if manifest
++                                             else r16["prov"]["uniform_order_sha256"]),
++            "expected_ordered_keys_sha256_reproduced": (manifest.get("ordered_keys_sha256_reproduced")
++                                                        if manifest else True),
++            "r16": r16["prov"] if r16 else None,
++            "seed": config.seed,
++            "train_episodes": train_eps,
++            "train_pool_samples": train_pool_samples,
++            "loader_positions": len(train_loader.dataset),
++            "normalizer_attached": model.normalizer is not None,
++            "manifest_batches": len(manifest["batches_local"]) if manifest else None,
++            "initial_trainable_sha256": trainable_sha(model),
++            "normalizer_sha256": normalizer_sha(model.normalizer),
++            "max_updates": getattr(config.training, "max_updates", 0),
++            "batch_size": config.data.batch_size,
++            "learning_rate": config.training.learning_rate,
++            "tail_loss_weight": args.tail_loss_weight,
++            "quat_sign_canon": bool(getattr(model.normalizer, "quat_sign_canon", False)),
++            "frames_mmap": bool(config.data.frames_mmap),
++            "mirror_augment": mirror,
++        }
++        print("[run_record] initial trainable sha256:", prov["initial_trainable_sha256"], flush=True)
++        print("[run_record] normalizer sha256:      ", prov["normalizer_sha256"], flush=True)
++        if prov["normalizer_sha256"] is None:
++            raise RuntimeError("no normalizer attached before training; the run record would be invalid")
++
+     # Create training config dict
+     training_config = create_training_config(config, args)
+ 
+@@ -237,6 +479,47 @@ def main():
+     finally:
+         cleanup_distributed()
+ 
++    if prov is not None:
++        # What the trainer actually consumed: every batch the loader yielded,
++        # mapped back to (episode_id, start_frame, cold_k) keys.
++        yielded = train_loader.batch_sampler.yielded
++        if r16 is not None:
++            expected = list(r16["order"])
++            consumed = [expected[k] for b in yielded for k in b]
++            prov["r16"]["cache_positions_consumed"] = sum(
++                r16["replay"].flags[k] for b in yielded for k in b)
++        else:
++            full_ds = train_loader.dataset.dataset
++            subset_idx = list(train_loader.dataset.indices)
++            consumed = [tuple(int(v) for v in full_ds.samples[subset_idx[k]]) for b in yielded for k in b]
++            expected = [tuple(int(v) for v in k) for k in manifest["ordered_keys"]]
++        prov.update({
++            "consumed_batches": len(yielded),
++            "consumed_samples": len(consumed),
++            "consumed_distinct_keys": len(set(consumed)),
++            "consumed_ordered_keys_sha256": keys_sha(consumed),
++            "consumed_keys_convention": "sha256 of '\\n'.join('ep/start/cold') in consumption order",
++            "consumed_keys": [list(k) for k in consumed],
++            "consumed_equals_manifest_prefix": consumed == expected[:len(consumed)],
++            "successful_updates": getattr(trainer, "_opt_updates", None),
++            "nonfinite_skipped_steps": getattr(trainer, "_nonfinite_skips", 0),
++            "nonfinite_batches": getattr(trainer, "_nonfinite_batches", 0),
++            "supervised_steps": getattr(trainer, "_supervised_steps", None),
++            "zero_supervision_steps": getattr(trainer, "_zero_supervision_steps", None),
++            "zero_supervision_updates": getattr(trainer, "_zero_supervision_updates", None),
++            "final_trainable_sha256": trainable_sha(trainer.raw_model),
++            "final_model_sha256": sha256_file(Path(config.training.checkpoint_dir) / "final_model.pt"),
++            "checkpoint_dir": config.training.checkpoint_dir,
++            "wall_seconds": round(time.time() - t_start, 1),
++        })
++        Path(config.training.checkpoint_dir).mkdir(parents=True, exist_ok=True)
++        json.dump(prov, open(Path(config.training.checkpoint_dir) / "run_record.json", "w"), indent=1)
++        print(f"[run_record] consumed {prov['consumed_samples']} samples in {prov['consumed_batches']} batches, "
++              f"equals manifest prefix: {prov['consumed_equals_manifest_prefix']}; "
++              f"successful updates: {prov['successful_updates']}; "
++              f"nonfinite skipped steps: {prov['nonfinite_skipped_steps']}", flush=True)
++        print(f"[run_record] final_model sha256: {prov['final_model_sha256']}", flush=True)
++
+     if is_main:
+         print("\nTraining complete!")
+ 
+diff --git a/generator/training/flow_matching.py b/generator/training/flow_matching.py
+index 7621bb8..c2208fa 100644
+--- a/generator/training/flow_matching.py
++++ b/generator/training/flow_matching.py
+@@ -108,14 +108,18 @@ class FlowMatchingLoss(nn.Module):
+         predicted_velocity: torch.Tensor,
+         target_velocity: torch.Tensor,
+         mask: Optional[torch.Tensor] = None,
++        weight: Optional[torch.Tensor] = None,
+     ) -> Dict[str, torch.Tensor]:
+         """
+         Compute flow matching loss.
+ 
+         Args:
+             predicted_velocity: [B, T, D] predicted velocity
+-            target_velocity: [B, T, D] target velocity
++            target_velocity: [B, T, D] velocity target
+             mask: Optional [B, T] validity mask
++            weight: Optional [B, T] per-position multiplier of the masked squared
++                error. It does not enter the denominator, which stays mask.sum():
++                every masked-in position keeps its coefficient.
+ 
+         Returns:
+             Dict with loss values
+@@ -124,7 +128,10 @@ class FlowMatchingLoss(nn.Module):
+ 
+         if mask is not None:
+             mask = mask.unsqueeze(-1)  # [B, T, 1]
+-            loss = (diff * mask).sum() / (mask.sum() * predicted_velocity.shape[-1] + 1e-8)
++            denominator = mask.sum() * predicted_velocity.shape[-1] + 1e-8
++            if weight is not None:
++                mask = mask * weight.unsqueeze(-1)
++            loss = (diff * mask).sum() / denominator
+         else:
+             loss = diff.mean()
+ 
+diff --git a/generator/training/trainer.py b/generator/training/trainer.py
+index b3423ec..1021274 100644
+--- a/generator/training/trainer.py
++++ b/generator/training/trainer.py
+@@ -60,6 +60,7 @@ class Trainer:
+         val_loader: Optional[DataLoader],
+         config: Dict[str, Any],
+         device: str = "cuda",
++        wrap_ddp: bool = True,
+     ):
+         """
+         Initialize Trainer.
+@@ -70,6 +71,8 @@ class Trainer:
+             val_loader: Validation data loader (optional)
+             config: Training configuration dict
+             device: Device to train on
++            wrap_ddp: False leaves the model unwrapped — with several ranks a card the synchronous job averages the
++                gradients itself (training/sync_trainer.py)
+         """
+         self.model = model.to(device)
+         self.train_loader = train_loader
+@@ -84,17 +87,20 @@ class Trainer:
+         self.is_main = (self.rank == 0)
+ 
+         # Wrap model with DDP
+-        if self.is_distributed:
+-            local_rank = int(os.environ["LOCAL_RANK"])
++        if self.is_distributed and wrap_ddp:
++            # the device this rank works on is the one ``device`` names: with several ranks a card it is not the
++            # local rank (scripts/train_sync.py, SYNC5K_RANKS_PER_CARD); with one rank a card it is the same number
++            index = str(device).rsplit(":", 1)[-1]
++            device_ids = [int(index) if index.isdigit() else int(os.environ["LOCAL_RANK"])]
+             # broadcast_buffers=False is value-neutral: the only registered buffer
+             # is the DiT's constant sinusoidal positional encoding, identical on
+             # every rank, so DDP's per-forward buffer broadcast is pure overhead.
+             self.model = DDP(
+-                self.model, device_ids=[local_rank], broadcast_buffers=False,
++                self.model, device_ids=device_ids, broadcast_buffers=False,
+             )
+ 
+         # Unwrapped model reference (for checkpoints, param counts, etc.)
+-        self.raw_model = self.model.module if self.is_distributed else self.model
++        self.raw_model = self.model.module if isinstance(self.model, DDP) else self.model
+ 
+         # Flow matching (the DiT predicts a velocity field)
+         self.flow_scheduler = FlowMatchingScheduler()
+@@ -106,6 +112,13 @@ class Trainer:
+         self.inpaint_prev_chunk = config.get("inpaint_prev_chunk", False)
+         self.prev_chunk_frames = config.get("prev_chunk_frames", 15)
+ 
++        # Loss weight of the window positions past the episode end (copies of its
++        # last frame); None = the unweighted objective. When set, the loss
++        # denominator is unchanged and every batch must carry "real_len".
++        self.tail_loss_weight = config.get("tail_loss_weight")
++        if self.tail_loss_weight is not None:
++            self.tail_loss_weight = float(self.tail_loss_weight)
++
+         # Optimizer (only trainable params, avoids wasting memory on frozen VLM).
+         # An unfrozen VLM vision tower gets its OWN group at a much smaller LR:
+         # it is pretrained, and these configs run learning_rate 1e-3, which would
+@@ -140,13 +153,24 @@ class Trainer:
+         # Learning rate: cosine decay over the epochs, stepped once per epoch
+         self.scheduler = CosineAnnealingLR(
+             self.optimizer,
+-            T_max=config.get("num_epochs", 100),
++            # max_updates mode: equal-budget runs across different dataset sizes
++            # need the LR schedule in UPDATE units, not epochs (an epoch of a
++            # 3-track set is ~3x the updates of a 1-track epoch).
++            T_max=(config.get("max_updates", 0) or config.get("num_epochs", 100)),
+             eta_min=config.get("learning_rate", 1e-4) * 0.01,
+         )
+ 
+         # Gradient accumulation
+         self.accumulation_steps = config.get("accumulation_steps", 1)
+ 
++        # Update-level budget (0 = epoch-based, the previous behaviour). When set,
++        # training stops after this many optimizer updates and the scheduler
++        # advances per update.
++        self.max_updates = int(config.get("max_updates", 0))
++        # Mid-run snapshots at these SUCCESSFUL-update counts (equal-budget
++        # contrasts sample the same training curve at several budgets).
++        self.snapshot_updates = tuple(config.get("snapshot_updates", ()) or ())
++
+         # Logging
+         self._setup_logging(config)
+         self.global_step = 0
+@@ -254,6 +278,26 @@ class Trainer:
+         model_t[:, :P] = 1.0
+         return noisy_traj, model_t, flow_mask
+ 
++    def _tail_position_weight(self, flow_mask, real_len):
++        """Per-position loss weight for the tail copies of a batch.
++
++        Positions ``j >= real_len`` of a sample window repeat the episode's last
++        frame; they get ``tail_loss_weight``, every other position 1. The prefix is
++        left at 1 here: ``flow_mask`` removes it and stays the loss denominator,
++        so each real supervised position keeps the coefficient it has unweighted.
++
++        Returns:
++            (weight [B, T], is_tail [B, T] bool)
++        """
++        if real_len is None:
++            raise RuntimeError("tail_loss_weight needs per-sample real_len from the dataset")
++        T = flow_mask.shape[1]
++        j = torch.arange(T, device=flow_mask.device)
++        real = real_len.to(flow_mask.device).clamp(0, T).unsqueeze(1)
++        is_tail = j.unsqueeze(0) >= real
++        weight = torch.where(is_tail, self.tail_loss_weight, 1.0).to(flow_mask.dtype)
++        return weight, is_tail
++
+     def train(self):
+         """Run full training loop."""
+         num_epochs = self.config.get("num_epochs", 100)
+@@ -290,7 +334,11 @@ class Trainer:
+             if self.val_loader is not None:
+                 val_metrics = self._validate(epoch)
+ 
+-            self.scheduler.step()
++            if self.max_updates > 0:
++                if getattr(self, "_updates_exhausted", False):
++                    break  # budget hit mid-epoch: skip the per-epoch scheduler step
++            else:
++                self.scheduler.step()
+ 
+             # Logging
+             epoch_time = time.time() - epoch_start
+@@ -303,6 +351,16 @@ class Trainer:
+             if val_metrics:
+                 log_msg += f"val_loss={val_metrics['loss']:.4f}, "
+             log_msg += f"lr={lr:.2e}, time={epoch_time:.1f}s"
++            if "real_future_positions" in train_metrics:
++                log_msg += (
++                    f" | tail_loss_weight={self.tail_loss_weight:g}, ref_loss={train_metrics['ref_loss']:.4f}, "
++                    f"real_future_positions={train_metrics['real_future_positions']}, "
++                    f"tail_positions={train_metrics['tail_positions']}, "
++                    f"all_padding_samples={train_metrics['all_padding_samples']}, "
++                    f"zero_supervision_batches={train_metrics['zero_supervision_batches']}, "
++                    f"steps supervised={getattr(self, '_supervised_steps', 0)} "
++                    f"zero={getattr(self, '_zero_supervision_steps', 0)}"
++                )
+             self.logger.info(log_msg)
+ 
+             # Log epoch-level metrics to TensorBoard
+@@ -397,6 +455,15 @@ class Trainer:
+         _t_prev = time.perf_counter()
+         _win_t0, _win_wait, _win_n = _t_prev, 0.0, 0
+ 
++        # Tail-copy accounting (tail_loss_weight set): positions per epoch, the
++        # unweighted loss of each step for reference, and a per-step JSONL record.
++        _tail_on = self.tail_loss_weight is not None
++        total_ref, epoch_real, epoch_tail, epoch_allpad, epoch_zero = 0.0, 0, 0, 0, 0
++        _win_supervised = 0
++        _steps_file = None
++        if _tail_on and self.is_main:
++            _steps_file = open(self.checkpoint_dir / "steps.jsonl", "a")
++
+         for batch_idx, batch in enumerate(loader):
+             _data_wait = time.perf_counter() - _t_prev
+             _win_wait += _data_wait
+@@ -419,11 +486,37 @@ class Trainer:
+                     trajectory, noisy_traj, t
+                 )
+ 
++                tail_weight, is_tail = None, None
++                if _tail_on:
++                    tail_weight, is_tail = self._tail_position_weight(flow_mask, batch.get("real_len"))
++
+                 outputs = self.model(rgb, language, noisy_trajectory=noisy_traj, timestep=model_t)
+-                losses = self.flow_loss_fn(outputs["velocity"], velocity_target, mask=flow_mask)
++                losses = self.flow_loss_fn(outputs["velocity"], velocity_target, mask=flow_mask,
++                                           weight=tail_weight)
+                 loss = losses["loss"] / self.accumulation_steps
+                 loss.backward()
+ 
++            if _tail_on:
++                _sup = flow_mask > 0
++                _real, _tail = int((_sup & ~is_tail).sum()), int((_sup & is_tail).sum())
++                _allpad = int(((_sup & ~is_tail).sum(1) == 0).sum())
++                epoch_real, epoch_tail, epoch_allpad = epoch_real + _real, epoch_tail + _tail, epoch_allpad + _allpad
++                epoch_zero += int(_real == 0)
++                _win_supervised += _real
++                with torch.no_grad():
++                    _ref = self.flow_loss_fn(outputs["velocity"].detach(), velocity_target,
++                                             mask=flow_mask)["loss"].item()
++                if math.isfinite(_ref):
++                    total_ref += _ref
++                if _steps_file is not None:
++                    _steps_file.write(json.dumps({
++                        "epoch": epoch, "batch": batch_idx, "loss": losses["loss"].item(), "ref_loss": _ref,
++                        "real_future_positions": _real, "tail_positions": _tail,
++                        "all_padding_samples": _allpad}) + "\n")
++                    _steps_file.flush()
++                if self.writer is not None:
++                    self.writer.add_scalar("train/ref_loss_step", _ref, self.global_step)
++
+             # Optimizer step (with gradient accumulation)
+             if (batch_idx + 1) % self.accumulation_steps == 0:
+                 # Gradient clipping
+@@ -452,6 +545,34 @@ class Trainer:
+ 
+                 if grads_finite:
+                     self.optimizer.step()
++                    # Successful-update accounting: the budget and (in max_updates
++                    # mode) the LR schedule advance only on real optimizer steps,
++                    # not per batch — accumulation and skipped non-finite batches
++                    # must not consume budget or anneal LR.
++                    self._opt_updates = getattr(self, "_opt_updates", 0) + 1
++                    _snaps = getattr(self, "snapshot_updates", ())
++                    if self._opt_updates in _snaps and self.is_main:
++                        torch.save({"epoch": epoch, "model_state_dict": self.raw_model.state_dict(),
++                                    "best_val_loss": self.best_val_loss, "config": self.config,
++                                    "opt_updates": self._opt_updates},
++                                   self.checkpoint_dir / f"snapshot_u{self._opt_updates}.pt")
++                        self.logger.info(f"snapshot at {self._opt_updates} successful updates")
++                    if _tail_on:
++                        # A step with no supervised position still steps AdamW and the
++                        # scheduler (weight decay and momentum move the weights).
++                        if _win_supervised == 0:
++                            self._zero_supervision_steps = getattr(self, "_zero_supervision_steps", 0) + 1
++                            self._zero_supervision_updates = getattr(self, "_zero_supervision_updates", []) + [self._opt_updates]
++                        else:
++                            self._supervised_steps = getattr(self, "_supervised_steps", 0) + 1
++                        _win_supervised = 0
++                    if self.max_updates > 0:
++                        self.scheduler.step()
++                        if self._opt_updates >= self.max_updates:
++                            self._updates_exhausted = True
++                            if self.is_main:
++                                self.logger.info(
++                                    f"max_updates={self.max_updates} successful updates reached — stopping")
+                 self.optimizer.zero_grad()
+ 
+             # Accumulate metrics — EXCLUDING non-finite batches, so a degenerate
+@@ -470,6 +591,9 @@ class Trainer:
+                           f"step was skipped", flush=True)
+             self.global_step += 1
+ 
++            if getattr(self, "_updates_exhausted", False):
++                break
++
+             # Log per-step metrics to TensorBoard
+             if self.writer is not None:
+                 self.writer.add_scalar("train/loss_step", losses["loss"].item(), self.global_step)
+@@ -518,11 +642,22 @@ class Trainer:
+         # diverged completely — guard the division rather than raising
+         # ZeroDivisionError on top of an already-bad run.
+         _n = max(1, num_batches)
+-        return {
++        metrics = {
+             "loss": total_loss / _n,
+             "nonfinite_batches": epoch_nonfinite,
+             "finite_batches": num_batches,
+         }
++        if _tail_on:
++            if _steps_file is not None:
++                _steps_file.close()
++            metrics.update({
++                "ref_loss": total_ref / _n,          # same steps, unweighted objective
++                "real_future_positions": epoch_real,
++                "tail_positions": epoch_tail,
++                "all_padding_samples": epoch_allpad,
++                "zero_supervision_batches": epoch_zero,
++            })
++        return metrics
+ 
+     @torch.no_grad()
+     def _validate(self, epoch: int) -> Dict[str, float]:
+diff --git a/tracker/training/scripts/rsl_rl/play.py b/tracker/training/scripts/rsl_rl/play.py
+index 665c4a9..0587aea 100644
+--- a/tracker/training/scripts/rsl_rl/play.py
++++ b/tracker/training/scripts/rsl_rl/play.py
+@@ -62,6 +62,27 @@ parser.add_argument(
+ cli_args.add_rsl_rl_args(parser)
+ # append AppLauncher cli args
+ AppLauncher.add_app_launcher_args(parser)
++parser.add_argument(
++    "--eval_json",
++    type=str,
++    default=None,
++    help="Dump per-step env-0 records and a single-episode settlement summary to "
++    "this JSON; the play loop then exits on env 0's first reset or --video_length.",
++)
++parser.add_argument(
++    "--seed",
++    type=int,
++    default=None,
++    help="Seed for the play rollout (wired to env_cfg.seed and the torch/np seeds).",
++)
++parser.add_argument(
++    "--r24_arm",
++    type=str,
++    default=None,
++    choices=["A", "B"],
++    help="R24 paired replay (with --eval_json). A: the -Play task as it is. B: the training task's physics, "
++         "events and observations, with A's exit rules, start sampling, reset perturbation and episode length.",
++)
+ args_cli = parser.parse_args()
+ # always enable cameras to record video
+ if args_cli.video:
+@@ -76,6 +97,8 @@ cli_args.check_rsl_rl_version()
+ """Rest everything follows."""
+ 
+ import gymnasium as gym
++import hashlib
++import json
+ import numpy as np
+ import os
+ import time
+@@ -97,6 +120,71 @@ import halo_tracker.tasks  # noqa: F401
+ DEFAULT_VIDEO_SECONDS = 30.0
+ 
+ 
++def _json_default(o):
++    return f"{getattr(o, '__module__', '')}.{getattr(o, '__name__', repr(o)[:60])}" if callable(o) else repr(o)
++
++
++def _cfg_diff(a, b, path="", out=None):
++    """Leaf paths at which two effective configurations differ (R24: arm A against arm B)."""
++    out = [] if out is None else out
++    if isinstance(a, dict) and isinstance(b, dict):
++        for k in sorted(set(a) | set(b)):
++            _cfg_diff(a.get(k), b.get(k), f"{path}.{k}" if path else str(k), out)
++    elif [repr(x) for x in _as_list(a)] != [repr(x) for x in _as_list(b)]:
++        out.append(path)
++    return out
++
++
++def _as_list(x):
++    return list(x) if isinstance(x, (list, tuple)) else [x]
++
++
++def _dr_samples(env):
++    """Randomization samples that can be read back from the simulation for env 0 (R24)."""
++    robot = env.unwrapped.scene.articulations["robot"]
++    out = {}
++    names = [str(n) for n in robot.data.body_names]
++    want = [names.index(n) for n in ("torso_link", "pelvis") if n in names]
++    try:  # mass properties as PhysX holds them: the base_com event acts here
++        coms = robot.root_physx_view.get_coms().detach().cpu().reshape(-1, 7)
++        masses = robot.root_physx_view.get_masses().detach().cpu().reshape(-1)
++        out["mass_kg"] = {"total": round(float(masses.sum()), 4), "min_body": round(float(masses.min()), 4),
++                          "max_body": round(float(masses.max()), 4), "bodies_in_view": int(masses.numel())}
++        out["com_body_frame"] = {names[i]: [round(float(v), 5) for v in coms[i].tolist()] for i in want if i < coms.shape[0]}
++    except Exception as e:
++        out["mass_props_error"] = repr(e)[:160]
++    try:  # friction and restitution per collision shape as PhysX holds them: the physics_material event acts here
++        pm = robot.root_physx_view.get_material_properties().detach().cpu().reshape(-1, 3)   # static, dynamic, restitution
++        out["physics_material"] = {
++            "shapes_in_view": int(pm.shape[0]),
++            "static_friction": [round(float(pm[:, 0].min()), 4), round(float(pm[:, 0].max()), 4)],
++            "dynamic_friction": [round(float(pm[:, 1].min()), 4), round(float(pm[:, 1].max()), 4)],
++            "restitution": [round(float(pm[:, 2].min()), 4), round(float(pm[:, 2].max()), 4)],
++            "per_shape_static_friction": [round(float(v), 4) for v in pm[:, 0].tolist()]}
++    except Exception as e:
++        out["physics_material_error"] = repr(e)[:160]
++    try:  # the joint defaults the action term offsets with
++        dj = robot.data.default_joint_pos[0].detach().cpu()
++        out["default_joint_pos"] = {str(n): round(float(v), 5) for n, v in zip(robot.data.joint_names, dj.tolist())}
++    except Exception as e:
++        out["default_joint_pos_error"] = repr(e)[:160]
++    out["actuators"] = {}
++    for gid, act in robot.actuators.items():
++        ent = {"joints": int(act.num_joints)}
++        try:
++            ent["delay_steps_env0"] = int(act.positions_delay_buffer.time_lags[0].item())
++        except Exception as e:
++            ent["delay_steps_env0"] = repr(e)[:80]
++        for attr in ("stiffness", "damping"):
++            try:
++                t = getattr(act, attr).detach().cpu()
++                ent[attr] = [round(float(t.min()), 3), round(float(t.max()), 3)]
++            except Exception:
++                pass
++        out["actuators"][str(gid)] = ent
++    return out
++
++
+ def _follow_robot(env, robot_index: int, step: int, total_steps: int) -> None:
+     """Video camera: close behind the robot for the first third of the video, then a slow pull-back to a wide shot."""
+     robot = env.unwrapped.scene.articulations["robot"]
+@@ -113,11 +201,265 @@ def _follow_robot(env, robot_index: int, step: int, total_steps: int) -> None:
+ 
+ def main():
+     """Play with RSL-RL agent."""
++    # Evaluation capture: wrap the Terrain-Play Z-only termination functions so the
++    # judge's exact inputs (reference Z, actual Z, threshold) are recorded at the
++    # call site — i.e. after the step's physics, before the auto-reset. The Play
++    # cfg's __post_init__ binds mdp.<func> at parse_env_cfg time, so patching the
++    # module attributes here is picked up by the env.
++    eval_capture = {"anchor": [], "ee": []}
++    # R23: one record per step, taken where the judge reads its inputs (after the step's physics, before
++    # any auto-reset): the reference frame of this step and the robot's root state relative to it. The
++    # anchor-position term is evaluated on every step, so its wrapper is the sampling point.
++    r23 = {"steps": []}
++    # R24: shadow of the training exit rules (logged in both arms; the active rules stay the Play ones),
++    # the randomization samples, and the pushes of the interval event.
++    r24 = {"arm": getattr(args_cli, "r24_arm", None) or "A", "shadow_first": {}, "push_steps": []}
++    if getattr(args_cli, "eval_json", None) is not None:
++        import halo_tracker.tasks.manager_based.tracking.g1.mdp as _mdp
++        from halo_tracker.tasks.manager_based.tracking.g1.mdp.commands import get_body_indexes as _gbi
++        from isaaclab.managers import SceneEntityCfg as _SceneEntityCfg      # as the env cfg itself imports it
++        from isaaclab.utils.math import quat_apply_inverse as _quat_apply_inverse
++        from isaaclab.utils.math import quat_error_magnitude as _quat_error
++
++        _orig_anchor = _mdp.bad_anchor_pos_z_only
++        _orig_ee = _mdp.bad_motion_body_pos_z_only
++        # the training task's exit rules: the functions and thresholds the c1000 teacher was trained with
++        _train_task = args_cli.task[: -len("-Play")] if args_cli.task.endswith("-Play") else args_cli.task
++        r24["train_task"] = _train_task
++        _tcfg = parse_env_cfg(
++            _train_task, device=args_cli.device, num_envs=1, use_fabric=not args_cli.disable_fabric
++        ).terminations
++        _sc = r24["shadow_cfg"] = {
++            "anchor_pos_3d": float(_tcfg.anchor_pos.params["threshold"]),
++            "anchor_ori": float(_tcfg.anchor_ori.params["threshold"]),
++            "ee_body_pos_3d": float(_tcfg.ee_body_pos.params["threshold"]),
++            "ee_bodies": list(_tcfg.ee_body_pos.params["body_names"]),
++            "joint_vel": float(_tcfg.joint_vel_out_of_limit.params["threshold"]),
++        }
++        _robot_cfg = _SceneEntityCfg("robot")
++
++        def _shadow(env, c):
++            """Training exit rules on this step's state; numbers from the same quantities, booleans from the functions."""
++            robot = env.scene.articulations["robot"]
++            g = robot.data.GRAVITY_VEC_W
++            bi = _gbi(c, _sc["ee_bodies"])
++            errs = torch.norm(c.body_pos_relative_w[0, bi] - c.robot_body_pos_w[0, bi], dim=-1)
++            k = int(errs.argmax())
++            jv = robot.data.joint_vel[0].abs()
++            vals = {
++                "anchor_pos_3d": float(torch.norm(c.anchor_pos_w[0] - c.robot_anchor_pos_w[0])),
++                "anchor_ori": float((_quat_apply_inverse(c.anchor_quat_w, g)[:, 2]
++                                     - _quat_apply_inverse(c.robot_anchor_quat_w, g)[:, 2]).abs()[0]),
++                "ee_body_pos_3d": float(errs[k]),
++                "joint_vel": float(jv.max()),
++            }
++            out = {
++                "anchor_pos_3d": _mdp.bad_anchor_pos(env, "motion", _sc["anchor_pos_3d"]),
++                "anchor_ori": _mdp.bad_anchor_ori(env, _robot_cfg, "motion", _sc["anchor_ori"]),
++                "ee_body_pos_3d": _mdp.bad_motion_body_pos(env, "motion", _sc["ee_body_pos_3d"], _sc["ee_bodies"]),
++                "joint_vel": _mdp.joint_vel_out_of_limit(env, _sc["joint_vel"], _robot_cfg),
++            }
++            return {
++                "values": {t: round(v, 4) for t, v in vals.items()},
++                "thresholds": {t: _sc[t] for t in vals},
++                "over": [t for t in vals if vals[t] > _sc[t]],
++                "function_over": [t for t in out if bool(out[t][0].item())],
++                "ee_body": c.cfg.body_names[bi[k]],
++                # R25: every tracked limb's 3D error and the fastest joint (the part of each rule)
++                "ee_errors": {c.cfg.body_names[i]: round(float(errs[j]), 4) for j, i in enumerate(bi)},
++                "joint": str(robot.data.joint_names[int(jv.argmax())]),
++            }
++
++        def _cap_anchor(env, command_name: str, threshold: float):
++            out = _orig_anchor(env, command_name, threshold)
++            c = env.command_manager.get_term(command_name)
++            ref = float(c.anchor_pos_w[0, -1].item())
++            act = float(c.robot_anchor_pos_w[0, -1].item())
++            eval_capture["anchor"].append(
++                {"ref": round(ref, 4), "act": round(act, 4), "diff": round(act - ref, 4),
++                 "thr": threshold, "fired": bool(out[0].item())})
++            robot = env.scene.articulations["robot"]
++            org = env.scene.env_origins[0]
++            ref_pos = c.anchor_pos_w[0] - org
++            ref_quat = c.anchor_quat_w[0]
++            rob_pos = robot.data.root_pos_w[0] - org
++            rob_quat = robot.data.root_quat_w[0]
++            try:
++                ori = float(_quat_error(ref_quat[None, :], rob_quat[None, :])[0])
++            except Exception:
++                ori = None
++            ref_j = getattr(c, "joint_pos", None)
++            # R25: both ankles in the clip's frame (the raw reference, the judge's re-anchored target, the robot) and the
++            # net contact forces of the feet, read where the judge reads its own inputs. Slip is the robot's world XY
++            # over a run of loaded steps; the target is what the 3D limb rule measures the robot against.
++            ankles, forces = {}, None
++            try:
++                bn = list(c.cfg.body_names)
++                for side, name in (("L", "left_ankle_roll_link"), ("R", "right_ankle_roll_link")):
++                    i = bn.index(name)
++                    ankles[side] = {
++                        "ref": [round(float(v), 5) for v in (c.body_pos_w[0, i] - org).detach().cpu().tolist()],
++                        "target": [round(float(v), 5) for v in (c.body_pos_relative_w[0, i] - org).detach().cpu().tolist()],
++                        "robot": [round(float(v), 5) for v in (c.robot_body_pos_w[0, i] - org).detach().cpu().tolist()]}
++            except Exception as e:
++                ankles = {"error": repr(e)[:120]}
++            try:
++                cf = env.scene.sensors["contact_forces"]
++                fw = cf.data.net_forces_w[0].detach().cpu()
++                forces = {str(n): [round(float(x), 1) for x in fw[j].tolist()] for j, n in enumerate(cf.body_names)
++                          if "ankle" in str(n) or "foot" in str(n)}
++            except Exception as e:
++                forces = {"error": repr(e)[:120]}
++            r23["steps"].append({
++                "n": len(r23["steps"]) + 1,
++                "ep_buf": int(env.episode_length_buf[0].item()),
++                "ref_frame": int(c.time_steps[0].item()),
++                "ref_pos": [round(float(v), 5) for v in ref_pos.detach().cpu().tolist()],
++                "ref_quat": [round(float(v), 6) for v in ref_quat.detach().cpu().tolist()],
++                "robot_pos": [round(float(v), 5) for v in rob_pos.detach().cpu().tolist()],
++                "robot_quat": [round(float(v), 6) for v in rob_quat.detach().cpu().tolist()],
++                "root_lin_vel_w": [round(float(v), 4) for v in robot.data.root_lin_vel_w[0].detach().cpu().tolist()],
++                "root_ang_vel_w": [round(float(v), 4) for v in robot.data.root_ang_vel_w[0].detach().cpu().tolist()],
++                "pos_err": round(float(torch.norm(ref_pos - rob_pos)), 5),
++                "ori_err": None if ori is None else round(ori, 5),
++                "anchor_z_diff": round(act - ref, 5),
++                "joint_pos": [round(float(v), 5) for v in robot.data.joint_pos[0].detach().cpu().tolist()],
++                "joint_vel": [round(float(v), 4) for v in robot.data.joint_vel[0].detach().cpu().tolist()],
++                "ref_joint_pos": None if ref_j is None else [round(float(v), 5) for v in ref_j[0].detach().cpu().tolist()],
++                "ankles": ankles,
++                "foot_force_w": forces,
++            })
++            sh = _shadow(env, c)
++            r23["steps"][-1]["shadow"] = sh
++            for t in sh["over"]:                               # first crossing of each training rule
++                r24["shadow_first"].setdefault(t, {
++                    "step": r23["steps"][-1]["n"], "ref_frame": r23["steps"][-1]["ref_frame"],
++                    "value": sh["values"][t], "threshold": sh["thresholds"][t],
++                    "part": sh["ee_body"] if t == "ee_body_pos_3d" else None})
++            return out
++
++        def _cap_ee(env, command_name: str, threshold: float, body_names=None):
++            out = _orig_ee(env, command_name, threshold, body_names)
++            c = env.command_manager.get_term(command_name)
++            idx = _gbi(c, body_names)
++            row = {"thr": threshold, "fired": bool(out[0].item()), "bodies": {}}
++            for i in idx:
++                name = c.cfg.body_names[i]
++                ref = float(c.body_pos_relative_w[0, i, -1].item())
++                act = float(c.robot_body_pos_w[0, i, -1].item())
++                row["bodies"][name] = {"ref": round(ref, 4), "act": round(act, 4),
++                                       "diff": round(act - ref, 4), "over": abs(act - ref) > threshold}
++            eval_capture["ee"].append(row)
++            return out
++
++        _mdp.bad_anchor_pos_z_only = _cap_anchor
++        _mdp.bad_motion_body_pos_z_only = _cap_ee
++
++    # R09 C-line: per-PHYSICS-SUBSTEP actuator capture. Two wrappers:
++    # DelayedPDActuator.compute entry -> RAW position targets (pre-delay);
++    # IdealPDActuator.compute entry -> DELAYED targets (already applied by the
++    # DelayedPD wrapper) + joint state; its exit -> computed/applied efforts.
++    actuator_log = {"rows": [], "call": 0, "groups": {}}
++    if getattr(args_cli, "eval_json", None) is not None:
++        from isaaclab.actuators import DelayedPDActuator as _DPD, IdealPDActuator as _IPD
++        import threading as _thr
++
++        _lock = _thr.Lock()
++        _orig_dpd = _DPD.compute
++        _orig_ipd = _IPD.compute
++        _pending_raw = {}
++
++        def _cap_dpd_compute(self, control_action, joint_pos, joint_vel):
++            _pending_raw[id(self)] = [round(v, 4) for v in control_action.joint_positions[0].detach().cpu().tolist()]
++            return _orig_dpd(self, control_action, joint_pos, joint_vel)
++
++        def _cap_ipd_compute(self, control_action, joint_pos, joint_vel):
++            gid = id(self)
++            delayed = [round(v, 4) for v in control_action.joint_positions[0].detach().cpu().tolist()]
++            raw = _pending_raw.pop(gid, None)
++            if gid not in actuator_log["groups"]:
++                try:
++                    names = [str(n) for n in self.joint_names]
++                except Exception:
++                    names = None
++                try:
++                    limit = [round(float(v), 2) for v in self.effort_limit[0].detach().cpu().tolist()]
++                except Exception:
++                    limit = None
++                actuator_log["groups"][gid] = {"names": names, "effort_limit_env0": limit}
++            out = _orig_ipd(self, control_action, joint_pos, joint_vel)
++            with _lock:
++                actuator_log["rows"].append({
++                    "call": actuator_log["call"],
++                    "group": gid,
++                    "raw_tgt": raw,
++                    "delayed_tgt": delayed,
++                    "q": [round(v, 4) for v in joint_pos[0].detach().cpu().tolist()],
++                    "dq": [round(v, 4) for v in joint_vel[0].detach().cpu().tolist()],
++                    "computed": [round(v, 2) for v in self.computed_effort[0].detach().cpu().tolist()],
++                    "applied": [round(v, 2) for v in self.applied_effort[0].detach().cpu().tolist()],
++                })
++                actuator_log["call"] += 1
++            return out
++
++        _DPD.compute = _cap_dpd_compute
++        _IPD.compute = _cap_ipd_compute
++
++    task = args_cli.task
+     env_cfg = parse_env_cfg(
+-        args_cli.task, device=args_cli.device, num_envs=args_cli.num_envs, use_fabric=not args_cli.disable_fabric
++        task, device=args_cli.device, num_envs=args_cli.num_envs, use_fabric=not args_cli.disable_fabric
+     )
+-    agent_cfg: RslRlOnPolicyRunnerCfg = cli_args.parse_rsl_rl_cfg(args_cli.task, args_cli)
++    agent_cfg: RslRlOnPolicyRunnerCfg = cli_args.parse_rsl_rl_cfg(task, args_cli)
+     cli_args.apply_motion_data_args(env_cfg, args_cli)
++    play_cfg = None
++    if getattr(args_cli, "r24_arm", None) == "B":
++        # R24 arm B: the training task as trained (physics, events, observations). Everything that would
++        # change the question is fixed to A's values: exit rules, start sampling, reset perturbation and
++        # episode length. Both tasks build the same runner configuration.
++        import copy
++        import functools
++
++        play_cfg = env_cfg
++        train_task = task[: -len("-Play")] if task.endswith("-Play") else task
++        env_cfg = parse_env_cfg(
++            train_task, device=args_cli.device, num_envs=args_cli.num_envs, use_fabric=not args_cli.disable_fabric
++        )
++        cli_args.apply_motion_data_args(env_cfg, args_cli)
++        env_cfg.terminations = play_cfg.terminations
++        env_cfg.episode_length_s = play_cfg.episode_length_s
++        for _attr in ("use_adaptive_sampling", "adaptive_uniform_ratio", "freeze_at_t0_prob", "debug_vis",
++                      "pose_range", "velocity_range", "joint_position_range", "joint_velocity_range"):
++            setattr(env_cfg.commands.motion, _attr, copy.deepcopy(getattr(play_cfg.commands.motion, _attr)))
++        task = train_task
++        print(f"[R24] arm B: task {task} with A's exit rules, start sampling, reset perturbation and episode length")
++        if getattr(env_cfg.events, "push_robot", None) is not None:
++            # log every push of the interval event (the event manager calls the function stored in the cfg)
++            r24["push_events"] = []
++            _orig_push = env_cfg.events.push_robot.func
++
++            @functools.wraps(_orig_push)      # the event manager validates the term against the function's signature
++            def _push_logged(env, env_ids, *args, **kwargs):
++                out = _orig_push(env, env_ids, *args, **kwargs)
++                try:
++                    _rb = env.scene.articulations["robot"]
++                    r24["push_events"].append({
++                        "step": len(r23["steps"]) + 1,          # the step being processed when the push lands
++                        "env0_pushed": True if env_ids is None else bool((env_ids == 0).any()),
++                        "root_lin_vel_w_env0": [round(float(v), 4) for v in _rb.data.root_vel_w[0, :3].detach().cpu().tolist()],
++                        "root_ang_vel_w_env0": [round(float(v), 4) for v in _rb.data.root_vel_w[0, 3:].detach().cpu().tolist()]})
++                except Exception as e:
++                    r24["push_events_error"] = repr(e)[:120]
++                return out
++
++            env_cfg.events.push_robot.func = _push_logged
++    if args_cli.seed is not None:
++        env_cfg.seed = args_cli.seed
++        agent_cfg.seed = args_cli.seed
++        import random
++
++        random.seed(args_cli.seed)
++        np.random.seed(args_cli.seed)
++        torch.manual_seed(args_cli.seed)
+     env_cfg.seed = agent_cfg.seed
+     if args_cli.device is not None:
+         agent_cfg.device = args_cli.device
+@@ -131,7 +473,7 @@ def main():
+     log_dir = os.path.dirname(resume_path)
+ 
+     # create isaac environment
+-    env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
++    env = gym.make(task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
+     if args_cli.video:
+         import carb
+ 
+@@ -183,25 +525,284 @@ def main():
+         return
+ 
+     obs = env.get_observations()
++    # Optional single-episode evaluation. Records are PRE-step states (the state the
++    # policy acts from), so a termination-step record is the last VALID state, never
++    # the post-reset one. Settles on env 0's first reset; video_steps is the outer cap.
++    eval_json = getattr(args_cli, "eval_json", None)
++    eval_records = []
++    episode_settled = False
++    settled = {}
++    robot = env.unwrapped.scene.articulations["robot"]
++    motion_cmd = env.unwrapped.command_manager.get_term("motion")
++    # scene snapshot: seed, robot spawn, and every scene object's pose (the sofa
++    # among them) so seat distance is computed in the run's own coordinates.
++    scene_snapshot = {"seed": args_cli.seed, "env_cfg_seed": env_cfg.seed, "objects": {}}
++    try:  # sofa arrives as the per-env terrain mesh (TerrainImporter), not a scene object
++        terrain = env.unwrapped.scene.terrain
++        scene_snapshot["terrain_env_origin"] = [round(v, 4) for v in terrain.env_origins[0].detach().cpu().tolist()]
++        scene_snapshot["terrain_origins"] = [[round(v, 4) for v in t.tolist()] for t in terrain.terrain_origins[:1].cpu()] \
++            if hasattr(terrain, "terrain_origins") else None
++    except Exception as e:
++        scene_snapshot["terrain_error"] = repr(e)[:120]
++    try:  # reference anchor at the initial frame, from the motion command itself
++        scene_snapshot["ref_anchor_pos_init"] = [round(v, 4) for v in motion_cmd.anchor_pos_w[0].detach().cpu().tolist()] \
++            if hasattr(motion_cmd, "anchor_pos_w") else None
++    except Exception:
++        scene_snapshot["ref_anchor_pos_init"] = None
++    scene_snapshot["robot_spawn"] = robot.data.root_pos_w[0].detach().cpu().round(decimals=4).tolist()
++    if eval_json is not None:
++        # R23 setup record: what the formal loader read (clips, frames, terrain), the reference at
++        # frame 0 and the robot's initial state, all for env 0 and in the clip's own frame.
++        org = env.unwrapped.scene.env_origins[0]
++        r23["setup"] = {
++            "motion_files": [str(f) for f in (getattr(motion_cmd.motion, "motion_files", None) or [])],
++            "num_motions": int(getattr(motion_cmd.motion, "num_motions", -1)),
++            "frames_total": int(getattr(motion_cmd.motion, "time_step_total", -1)),
++            "motion_start_indices": [int(v) for v in getattr(motion_cmd.motion, "motion_start_indices", []).tolist()],
++            "motion_end_indices": [int(v) for v in getattr(motion_cmd.motion, "motion_end_indices", []).tolist()],
++            "motion_fps": float(np.asarray(motion_cmd.motion.fps).reshape(-1)[0]),
++            "motion_terrain_variant": [str(v) if v is not None else None for v in getattr(motion_cmd.motion, "motion_terrain_variant", [])],
++            "terrain_variant_env0": (motion_cmd._env_terrain_variant[0] if getattr(motion_cmd, "_env_terrain_variant", None) else None),
++            "env_origin": [round(float(v), 5) for v in org.detach().cpu().tolist()],
++            "time_steps_init": int(motion_cmd.time_steps[0].item()),
++            "ref_pos_init": [round(float(v), 5) for v in (motion_cmd.anchor_pos_w[0] - org).detach().cpu().tolist()],
++            "ref_quat_init": [round(float(v), 6) for v in motion_cmd.anchor_quat_w[0].detach().cpu().tolist()],
++            "robot_pos_init": [round(float(v), 5) for v in (robot.data.root_pos_w[0] - org).detach().cpu().tolist()],
++            "robot_quat_init": [round(float(v), 6) for v in robot.data.root_quat_w[0].detach().cpu().tolist()],
++            "robot_root_lin_vel_init": [round(float(v), 5) for v in robot.data.root_lin_vel_w[0].detach().cpu().tolist()],
++            "robot_root_ang_vel_init": [round(float(v), 5) for v in robot.data.root_ang_vel_w[0].detach().cpu().tolist()],
++            "robot_joint_vel_init_max": round(float(robot.data.joint_vel[0].abs().max()), 5),
++            "robot_joint_vel_init": [round(float(v), 5) for v in robot.data.joint_vel[0].detach().cpu().tolist()],
++            "robot_joint_pos_init": [round(float(v), 5) for v in robot.data.joint_pos[0].detach().cpu().tolist()],
++            "joint_names": [str(n) for n in robot.data.joint_names],
++            "pin_start_frame": os.environ.get("MOTION_PIN_START_FRAME", ""),
++            "pin_start_frame_idx": os.environ.get("MOTION_PIN_START_FRAME_IDX", ""),
++        }
++        try:
++            so = motion_cmd.robot_object_pos_w
++            r23["setup"]["sofa_pos"] = None if so is None else [round(float(v), 5) for v in (so[0] - org).detach().cpu().tolist()]
++            r23["setup"]["sofa_quat"] = None if so is None else [round(float(v), 6) for v in motion_cmd.robot_object_quat_w[0].detach().cpu().tolist()]
++        except Exception as e:
++            r23["setup"]["sofa_error"] = repr(e)[:120]
++        # R24: what is in effect in this run after the environment resolved it. The effective
++        # configuration is dumped next to the record (callables by name) and hashed.
++        try:
++            _d = env_cfg.to_dict()
++            r24["effective_cfg_sha256"] = hashlib.sha256(json.dumps(_d, sort_keys=True, default=_json_default).encode()).hexdigest()
++            with open(eval_json + ".cfg.json", "w") as f:
++                json.dump(_d, f, indent=1, sort_keys=True, default=_json_default)
++            r24["effective_cfg_file"] = eval_json + ".cfg.json"      # arm A's own record gives the A side
++        except Exception as e:
++            r24["effective_cfg_error"] = repr(e)[:200]
++        r24["events"] = {}
++        for _name, _ecfg in vars(env_cfg.events).items():
++            if _name.startswith("_"):
++                continue
++            if _ecfg is None:
++                r24["events"][_name] = None
++            else:
++                r24["events"][_name] = {"mode": _ecfg.mode, "interval_range_s": _ecfg.interval_range_s,
++                                        "params": {k: v for k, v in (_ecfg.params or {}).items() if k != "asset_cfg"}}
++        try:
++            r24["dr_samples"] = _dr_samples(env)
++        except Exception as e:
++            r24["dr_samples_error"] = repr(e)[:200]
++
++    def _push_left():
++        """Seconds until the next push of the interval event (env 0); None when the event is absent."""
++        try:
++            em = env.unwrapped.event_manager
++            for _i, _tc in enumerate(em._mode_term_cfgs["interval"]):
++                if _tc.name == "push_robot":
++                    return float(em._interval_term_time_left[_i][0].item())
++        except Exception:
++            return None
++        return None
++
++    _push_prev = [_push_left()]
++    r24["push_first_time_left_at_start"] = _push_prev[0]
++
++    # Control-diagnostic probes (R07): reference joint targets from the motion
++    # command, the action manager's scaled+offset joint targets, actual joint
++    # angles, and applied torques. Attribute names probed defensively.
++    if eval_json is not None:  # actual actuator command lags for env 0, pre-first-action
++        try:
++            for gid, act in env.unwrapped.scene.articulations["robot"].actuators.items():
++                try:
++                    lag = int(act.positions_delay_buffer.time_lags[0].item())
++                except Exception:
++                    lag = None
++                actuator_log["groups"].setdefault(id(act), {})["cfg_name"] = str(gid)
++                actuator_log["groups"][id(act)]["time_lag_steps_env0"] = lag
++                actuator_log["groups"][id(act)]["time_lag_ms_env0"] = None if lag is None else lag * 5
++        except Exception as e:
++            actuator_log["lag_read_error"] = repr(e)[:150]
++
++    joint_diag = {}
++    if eval_json is not None:
++        joint_diag["names"] = [str(n) for n in robot.data.joint_names]
++        try:
++            joint_diag["effort_limits"] = [round(float(v), 2) for v in
++                                           robot.cfg.actuators["legs"].effort_limit.detach().cpu().tolist()]
++        except Exception:
++            try:
++                joint_diag["effort_limits"] = [round(float(v), 2) for v in
++                                               env.unwrapped.scene["robot"].cfg.actuators["legs"].effort_limit.cpu().tolist()]
++            except Exception:
++                joint_diag["effort_limits"] = None
++        try:
++            joint_diag["init_root_vel"] = [round(float(v), 4) for v in robot.data.root_lin_vel_b[0].detach().cpu().tolist()]
++        except Exception:
++            joint_diag["init_root_vel"] = None
++        ref_attrs = [a for a in ("joint_pos", "ref_joint_pos", "robot_joint_pos") if hasattr(motion_cmd, a)]
++        joint_diag["ref_attr"] = ref_attrs[0] if ref_attrs else None
++        am = env.unwrapped.action_manager
++        joint_diag["action_terms"] = list(am.active_terms)
+     timestep = 0
++    # R26: the reference index this run starts from -- 0 for a frame-0 run, the pinned index for a mid-episode start
++    # (MOTION_PIN_START_FRAME_IDX). The rewind check below is relative to it, so both kinds of start are judged alike.
++    first_ref = int((r23.get("setup") or {}).get("time_steps_init", 0)) if eval_json is not None else 0
+     while simulation_app.is_running():
+         start_time = time.time()
+         if args_cli.video and args_cli.robot_id is not None:
+             _follow_robot(env, args_cli.robot_id - 1, timestep, video_steps)
++        if eval_json is not None:  # pre-step state: last valid on a termination step
++            rec = {
++                "t": timestep + 1,
++                "ep_buf": int(env.unwrapped.episode_length_buf[0].item()),
++                "ref_frame": int(motion_cmd.time_steps[0].item()),
++                "root_xyz": [round(v, 4) for v in robot.data.root_pos_w[0].detach().cpu().tolist()],
++            }
++            try:  # foot net contact forces (N), world frame, env 0 — support evidence
++                cf = env.unwrapped.scene.sensors["contact_forces"]
++                names_cf = [str(n) for n in cf.body_names]
++                fz = cf.data.net_forces_w[0, :, 2].detach().cpu()
++                rec["foot_fz"] = {n: round(float(fz[i]), 1) for i, n in enumerate(names_cf) if "foot" in n or "ankle" in n}
++            except Exception:
++                rec["foot_fz"] = None
++            try:  # ankle-link world xy (loaded-foot horizontal displacement)
++                bn = [str(n) for n in robot.data.body_names]
++                bp = robot.data.body_pos_w[0].detach().cpu()
++                rec["ankle_xy"] = {
++                    "L": [round(float(bp[bn.index("left_ankle_pitch_link")][i]), 4) for i in (0, 1)],
++                    "R": [round(float(bp[bn.index("right_ankle_pitch_link")][i]), 4) for i in (0, 1)],
++                }
++            except Exception:
++                rec["ankle_xy"] = None
++            eval_records.append(rec)
+         with torch.inference_mode():
+             actions = policy(obs)
+-            obs, _, _, _ = env.step(actions)
+-        if args_cli.video:
+-            timestep += 1
+-            # Exit the play loop after recording one video
+-            if timestep == video_steps:
+-                break
++            obs, rew, dones, extras = env.step(actions)
++        timestep += 1
++        if eval_json is not None:
++            pl = _push_left()                                   # R24: the interval push event, when present
++            if pl is not None and r23["steps"]:
++                r23["steps"][-1]["push_time_left"] = round(pl, 4)
++                if _push_prev[0] is not None and pl > _push_prev[0] + 1e-6:
++                    r24["push_steps"].append({"step": timestep, "time_left_before": round(_push_prev[0], 4),
++                                              "time_left_after": round(pl, 4)})
++                _push_prev[0] = pl
++            if r23["steps"] and not episode_settled and r23["steps"][-1]["ref_frame"] != first_ref + timestep - 1:
++                # the reference re-pinned to another frame (clip tail): that record is not this window's
++                _last = r23["steps"][-2] if len(r23["steps"]) > 1 else None
++                r23["steps"].pop()
++                settled = {"steps_run": timestep - 1, "env_survival_steps": timestep - 1,
++                           "frames_tracked": int(_last["ep_buf"]) if _last else 0,
++                           "last_ref_frame": int(_last["ref_frame"]) if _last else None,
++                           "fired_terminations": [], "is_time_out": None, "last_valid_state": None,
++                           "note": "reference rewound (clip tail) after this step"}
++                episode_settled = True
++        if eval_json is not None and joint_diag.get("action_terms"):
++            # read AFTER env.step: the term now holds THIS step's processed command
++            # (a pre-step read returns the previous step's; first row was all zeros)
++            am = env.unwrapped.action_manager
++            term = am.get_term(joint_diag["action_terms"][0])
++            joint_diag.setdefault(
++                "q_tgt", []).append(
++                [round(float(v), 4) for v in term._processed_actions[0].detach().cpu().tolist()])
++        if eval_json is not None:
++            eval_records[-1]["rew"] = float(rew[0].item())
++            if joint_diag.get("ref_attr"):
++                ref = getattr(motion_cmd, joint_diag["ref_attr"])[0].detach().cpu()
++                joint_diag.setdefault("q_ref", []).append([round(float(v), 4) for v in ref.tolist()])
++                joint_diag.setdefault("q_act", []).append(
++                    [round(float(v), 4) for v in robot.data.joint_pos[0].detach().cpu().tolist()])
++                try:
++                    joint_diag.setdefault("tau", []).append(
++                        [round(float(v), 2) for v in robot.data.applied_torque[0].detach().cpu().tolist()])
++                except Exception:
++                    joint_diag.setdefault("tau", None)
++            if bool(dones[0].item()):
++                term = env.unwrapped.termination_manager
++                fired = [name for name in term.active_terms
++                         if bool(term.get_term(name)[0].item())]
++                settled = {
++                    "steps_run": timestep,
++                    "env_survival_steps": timestep,
++                    "frames_tracked": int(eval_records[-1]["ep_buf"]),
++                    "last_ref_frame": int(eval_records[-1]["ref_frame"]),
++                    "fired_terminations": fired,
++                    "is_time_out": bool(extras.get("time_outs", torch.zeros(1))[0].item()),
++                    "last_valid_state": eval_records[-1]["root_xyz"],
++                }
++                if eval_capture["anchor"]:
++                    # the judge's own numbers at the firing step (post-physics,
++                    # pre-reset), plus the ~10-step window into the crossing
++                    settled["judge_window"] = {
++                        "anchor": eval_capture["anchor"][-12:],
++                        "ee": eval_capture["ee"][-12:],
++                    }
++                try:  # per-item episode reward sums (env 0)
++                    log = extras.get("log", {}) if isinstance(extras, dict) else {}
++                    settled["episode_reward_terms"] = {
++                        str(k): round(float(v[0].item() if torch.is_tensor(v) and v.dim() else v), 4)
++                        for k, v in log.items() if "Reward" in str(k)}
++                except Exception as e:
++                    settled["episode_reward_terms"] = {"error": repr(e)[:100]}
++                episode_settled = True
++
++        # Exit the play loop after one video (or the evaluation's outer cap /
++        # settled single episode).
++        if timestep == video_steps:
++            break
++        if episode_settled:
++            break
+ 
+         # time delay for real-time evaluation
+         sleep_time = dt - (time.time() - start_time)
+         if args_cli.real_time and sleep_time > 0:
+             time.sleep(sleep_time)
+ 
++    if eval_json is not None:
++        if not settled:
++            settled = {"steps_run": timestep, "env_survival_steps": timestep,
++                       "frames_tracked": int(eval_records[-1]["ep_buf"]) if eval_records else 0,
++                       "last_ref_frame": int(eval_records[-1]["ref_frame"]) if eval_records else None,
++                       "fired_terminations": [], "is_time_out": None,
++                       "last_valid_state": eval_records[-1]["root_xyz"] if eval_records else None,
++                       "note": "outer cap reached"}
++        z = [r["root_xyz"][2] for r in eval_records]
++        settled.update({
++            "checkpoint": str(args_cli.checkpoint),
++            "rew_sum": round(sum(r["rew"] for r in eval_records), 3),
++            "rew_mean": round(sum(r["rew"] for r in eval_records) / max(len(eval_records), 1), 4),
++            "root_z_min": round(min(z), 4) if z else None,
++            "seat_load_bearing": "unmeasured",  # no sofa-attributed contact signal read in this pass
++        })
++        actuator_log["groups"] = {str(k): v for k, v in actuator_log["groups"].items()}
++        for r in actuator_log["rows"]:
++            r["group"] = str(r["group"])
++        with open(eval_json, "w") as f:
++            json.dump({"settled": settled, "scene": scene_snapshot, "records": eval_records,
++                       "joint_diag": {k: v for k, v in joint_diag.items() if v is not None},
++                       "actuator_log": actuator_log,
++                       "r23_setup": r23.get("setup"), "r23_steps": r23["steps"],
++                       "r24": {k: v for k, v in r24.items() if k != "dr_samples"}, "r24_dr_samples": r24.get("dr_samples")}, f, indent=1)
++        if eval_json is not None:
++            print(f"[R24] arm {r24['arm']}: shadow first crossings {json.dumps(r24['shadow_first'])}; pushes at steps "
++                  f"{[p['step'] for p in r24['push_steps']]}")
++        print(f"[eval] settled: {settled}")
++
+     # close the simulator
+     env.close()
+ 
+diff --git a/tracker/training/scripts/rsl_rl/train.py b/tracker/training/scripts/rsl_rl/train.py
+index 64914c5..faadc73 100644
+--- a/tracker/training/scripts/rsl_rl/train.py
++++ b/tracker/training/scripts/rsl_rl/train.py
+@@ -46,6 +46,36 @@ parser.add_argument(
+ )
+ parser.add_argument("--seed", type=int, default=None, help="Seed used for the environment")
+ parser.add_argument("--max_iterations", type=int, default=None, help="RL Policy training iterations.")
++parser.add_argument(
++    "--freeze-at-t0-prob",
++    type=float,
++    default=None,
++    help="Override commands.motion.freeze_at_t0_prob, the probability that an episode keeps its reference at the "
++         "clip's first frame and never advances it; omitted = the task's value. (The environment configuration is "
++         "not a hydra override here, so this is a plain argument.)",
++)
++parser.add_argument(
++    "--r26-arm",
++    type=str,
++    default=None,
++    choices=["B"],
++    help="R26 arm B: the strict limb rule (ankles and wrists, 3D) no longer terminates; it is logged by the R26 hooks. "
++         "The root position, root tilt, joint speed and time-out terms stay.",
++)
++parser.add_argument(
++    "--r26-hooks-dir",
++    type=str,
++    default=None,
++    help="R26 hooks (r26_hooks.py): directory for the episode ledger, the start-sampler state and transition shards. "
++         "Omitted = no hooks.",
++)
++parser.add_argument("--r26-record-steps", type=int, default=0,
++                    help="R26 hooks: record transition shards for the first N iterations (0 = none).")
++parser.add_argument("--r26-recover-steps", type=int, default=5,
++                    help="R26 hooks: consecutive steps without a strict limb violation that count as recovered.")
++parser.add_argument("--motion-report", type=str, default=None,
++                    help="R27: write what the motion command loaded (clips, per-env compatible counts, first-reset coverage) "
++                         "to this JSON before training starts.")
+ parser.add_argument(
+     "--distributed", action="store_true", default=False, help="Run training with multiple GPUs or nodes."
+ )
+@@ -155,6 +185,17 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
+         args_cli.max_iterations if args_cli.max_iterations is not None else agent_cfg.max_iterations
+     )
+     cli_args.apply_motion_data_args(env_cfg, args_cli)
++    if args_cli.freeze_at_t0_prob is not None:
++        env_cfg.commands.motion.freeze_at_t0_prob = args_cli.freeze_at_t0_prob
++    # R26: the strict limb rule is read where the termination manager reads its inputs; arm B keeps it out of the
++    # active terminations (the hooks log it), everything else of the task stays.
++    _r26_cap = None
++    if args_cli.r26_arm == "B" or args_cli.r26_hooks_dir:
++        import r26_hooks
++
++        _r26_cap = r26_hooks.install_strict_capture(env_cfg)
++    if args_cli.r26_arm == "B":
++        env_cfg.terminations.ee_body_pos = None
+ 
+     # set the environment seed
+     # note: certain randomizations occur in the environment initialization so we set the seed here
+@@ -229,6 +270,14 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
+ 
+     # create runner from rsl-rl; a NaN env output resets that env instead of ending the run
+     install_nan_sanitizer()
++    _r26 = None
++    if args_cli.r26_hooks_dir:
++        _r26 = r26_hooks.R26Hooks(env, _r26_cap, args_cli.r26_hooks_dir, args_cli, agent_cfg)
++        env = _r26.proxy()
++    if args_cli.motion_report:
++        import r26_hooks
++
++        r26_hooks.motion_report(env.unwrapped, args_cli.motion_report)
+     runner_class = DistillationRunner if cli_args.is_multi_teacher_distillation(agent_cfg) else OnPolicyRunner
+     runner = runner_class(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
+     # write git state to logs
+@@ -253,6 +302,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
+         # A warm start loads from a DIFFERENT run: restart the iteration count. --resume continues it.
+         if is_warm_start:
+             runner.current_learning_iteration = 0
++        else:
++            # A checkpoint is written after its iteration's update and carries that iteration's index; without this the
++            # first iteration of every resumed segment would run under the last one's index (R27: cumulative count).
++            runner.current_learning_iteration += 1
+ 
+     # dump the configuration into log-directory (rank 0 only: each DDP rank derives its own timestamped log_dir).
+     if is_rank_zero:
+@@ -264,6 +317,9 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
+     # run training
+     runner.learn(num_learning_iterations=agent_cfg.max_iterations, init_at_random_ep_len=True)
+ 
++    if _r26 is not None:
++        _r26.close()
++
+     # close the simulator
+     env.close()
+ 
+diff --git a/tracker/training/source/halo_tracker/halo_tracker/tasks/manager_based/tracking/g1/mdp/commands.py b/tracker/training/source/halo_tracker/halo_tracker/tasks/manager_based/tracking/g1/mdp/commands.py
+index 787e1e3..8657510 100644
+--- a/tracker/training/source/halo_tracker/halo_tracker/tasks/manager_based/tracking/g1/mdp/commands.py
++++ b/tracker/training/source/halo_tracker/halo_tracker/tasks/manager_based/tracking/g1/mdp/commands.py
+@@ -168,6 +168,35 @@ def _resolve_motion_files(cfg: MotionCommandCfg) -> str | list[str] | None:
+     return motion_files
+ 
+ 
++class HostStore:
++    """A motion tensor kept in host memory (R27, MOTION_STORE=cpu). Indexing it -- with a plain index or a LongTensor
++    on any device -- gathers on the host and returns the rows on ``device``; shape and dtype are the stored
++    tensor's. The command reads motion rows once per step for the resetting or observed frames, a few thousand rows
++    at most, so the transfer is negligible while thousands of clips never occupy accelerator memory."""
++
++    def __init__(self, tensor: torch.Tensor, device: str):
++        try:
++            tensor = tensor.pin_memory()
++        except RuntimeError:
++            pass
++        self.tensor, self.device = tensor, torch.device(device)
++
++    def __getitem__(self, idx):
++        if isinstance(idx, tuple):                      # e.g. [time_steps, body_index]
++            idx = tuple(i.to("cpu") if isinstance(i, torch.Tensor) and i.is_cuda else i for i in idx)
++        elif isinstance(idx, torch.Tensor) and idx.is_cuda:
++            idx = idx.to("cpu")
++        return self.tensor[idx].to(self.device, non_blocking=self.tensor.is_pinned())
++
++    @property
++    def shape(self):
++        return self.tensor.shape
++
++    @property
++    def dtype(self):
++        return self.tensor.dtype
++
++
+ class MotionLoader:
+     """Loads processed NPZ motion data with boundary tracking.
+ 
+@@ -224,8 +253,14 @@ class MotionLoader:
+                     ) from e
+             per_motion_body_idx.append(idx_cache[key])
+ 
++        # MOTION_STORE=cpu keeps the per-frame tensors in host memory (HostStore) instead of the accelerator; the
++        # default builds them on the accelerator as before. Same values either way.
++        store_host = device != "cpu" and os.environ.get("MOTION_STORE", "device").lower() == "cpu"
++
+         def _cat(key):
+             """Scalar-per-motion concat along time dim. Shape: (sum(T_i), …)."""
++            if store_host:
++                return HostStore(torch.cat([torch.tensor(d[key], dtype=torch.float32) for d in all_data], dim=0), device)
+             return torch.cat([
+                 torch.tensor(d[key], dtype=torch.float32, device=device)
+                 for d in all_data
+@@ -233,6 +268,9 @@ class MotionLoader:
+ 
+         def _cat_body(key):
+             """Per-motion slice-to-tracked + concat. Shape: (sum(T_i), N_track, …)."""
++            if store_host:
++                return HostStore(torch.cat([torch.tensor(d[key], dtype=torch.float32)[:, idx]
++                                            for d, idx in zip(all_data, per_motion_body_idx)], dim=0), device)
+             return torch.cat([
+                 torch.tensor(d[key], dtype=torch.float32, device=device)[:, idx]
+                 for d, idx in zip(all_data, per_motion_body_idx)
+@@ -526,7 +564,7 @@ class MotionCommand(CommandTerm):
+ 
+     # -- CommandTerm lifecycle --
+ 
+-    def _resample_command(self, env_ids: Sequence[int]):
++    def _resample_command(self, env_ids: Sequence[int], reason: str = "reset", *, pin_prob_applied: bool = False):
+         if len(env_ids) == 0:
+             return
+ 
+@@ -536,6 +574,28 @@ class MotionCommand(CommandTerm):
+             rand_motion = torch.randint(0, self.motion.num_motions, (len(env_ids),), device=self.device)
+             self.time_steps[env_ids] = self.motion.motion_start_indices[rand_motion]
+ 
++        # Evaluation hook (base class: adaptive sampling starts mid-clip): pin the
++        # chosen motion to a fixed frame, same semantics as the terrain subclass.
++        # The probability pin fires ONLY at episode reset (reason="reset", the
++        # default for every caller outside _update_command); clip-overflow
++        # resamples keep the original uniform sampling. The terrain subclass
++        # draws first and passes pin_prob_applied=True, so the per-reset pin is
++        # applied exactly once per env (no double 25% draw).
++        _pin_idx = os.environ.get("MOTION_PIN_START_FRAME_IDX", "")
++        _pin_prob = float(os.environ.get("MOTION_PIN_START_PROB", "0") or 0.0)
++        if os.environ.get("MOTION_PIN_START_FRAME") == "1" or _pin_idx != "":
++            motion_ids = self.motion.get_motion_id(self.time_steps[env_ids])
++            self.time_steps[env_ids] = self.motion.motion_start_indices[motion_ids] + (
++                int(_pin_idx) if _pin_idx != "" else 0)
++        elif reason == "reset" and not pin_prob_applied and 0.0 < _pin_prob <= 1.0:
++            # FRESH per-env, per-reset draw; nothing latched across resets
++            mask = torch.rand(len(env_ids), device=self.device) < _pin_prob
++            if bool(mask.any()):
++                ids_t = env_ids if isinstance(env_ids, torch.Tensor) else torch.as_tensor(env_ids, device=self.device)
++                sel = ids_t[mask]
++                m_ids = self.motion.get_motion_id(self.time_steps[sel])
++                self.time_steps[sel] = self.motion.motion_start_indices[m_ids]
++
+         # Freeze at t=0: with some probability, keep time_steps at motion start and freeze advancement
+         self._frozen[env_ids] = False
+         if self.cfg.freeze_at_t0_prob > 0.0:
+@@ -607,7 +667,8 @@ class MotionCommand(CommandTerm):
+         resample_ids = torch.cat([torch.where(at_boundary)[0], torch.where(overflow)[0]]).unique()
+ 
+         if len(resample_ids) > 0:
+-            self._resample_command(resample_ids)
++            # Mid-episode clip chaining: keep the original uniform sampling, no pin.
++            self._resample_command(resample_ids, reason="overflow")
+ 
+         self._update_relative_body_poses()
+ 
+@@ -1056,7 +1117,11 @@ class MotionCommandObjectTerrain(MotionCommand):
+         One batched ``torch.multinomial`` over the padded bucket tensor built in ``__init__``; padded
+         positions carry weight 0, so a motion outside an env's bucket is unreachable. Every bucket has
+         at least one valid entry (asserted in ``_build_compatible_motion_buckets``).
++        MOTION_PIN_ENV_CLIP=1 (evaluation only): env i always plays clip i modulo the clip count, so one
++        process can replay one clip per environment.
+         """
++        if os.environ.get("MOTION_PIN_ENV_CLIP") == "1":
++            return (env_ids_t.to(self.device) % self.motion.num_motions).long()
+         rows = self._env_buckets_padded[env_ids_t]      # (N, max_bucket)
+         weights = self._env_bucket_valid[env_ids_t]     # (N, max_bucket)
+         sampled_col = torch.multinomial(weights, 1).squeeze(1)           # (N,)
+@@ -1068,7 +1133,7 @@ class MotionCommandObjectTerrain(MotionCommand):
+ 
+     # ── Graveyard Dispatcher (reset logic) ────────────────────────────
+ 
+-    def _resample_command(self, env_ids: Sequence[int]):
++    def _resample_command(self, env_ids: Sequence[int], reason: str = "reset"):
+         # The terrain is fixed per env and the sampled clips always match it, so only objects are dispatched.
+         if len(env_ids) == 0:
+             return
+@@ -1089,10 +1154,41 @@ class MotionCommandObjectTerrain(MotionCommand):
+         )
+         window = (lengths - effective_skip).float().clamp(min=1.0)
+         offsets = (torch.rand(len(motion_ids), device=self.device) * window).long()
++        # R26: return-based start bins. With MOTION_START_SAMPLING=return the bin of every episode reset is drawn
++        # from a distribution the training loop keeps on this term (SuperMimic's ReturnSampler over the tracking
++        # reward of the real rollouts), then a frame uniformly inside the bin. The calibration skip stays and
++        # clip-overflow chaining keeps the uniform sampling above.
++        if (os.environ.get("MOTION_START_SAMPLING", "") == "return" and reason == "reset"
++                and getattr(self, "_start_dist", None) is not None):
++            _B = self.bin_count
++            _len = lengths.clamp(min=1)
++            _bin = torch.multinomial(self._start_dist.to(self.device), len(motion_ids), replacement=True)
++            _lo = torch.maximum((_bin * _len + _B - 1) // _B, effective_skip)
++            _hi = torch.maximum(((_bin + 1) * _len + _B - 1) // _B, _lo + 1)
++            offsets = torch.minimum(
++                _lo + (torch.rand(len(motion_ids), device=self.device) * (_hi - _lo)).long(), _len - 1)
++            effective_skip = torch.zeros_like(effective_skip)
++        _pin = os.environ.get("MOTION_PIN_START_FRAME", "")
++        _pin_idx = os.environ.get("MOTION_PIN_START_FRAME_IDX", "")
++        _pin_prob = float(os.environ.get("MOTION_PIN_START_PROB", "0") or 0.0)
++        if _pin == "1" or _pin_idx != "":
++            # deterministic evaluation pin: whole batch to one fixed frame
++            effective_skip = torch.zeros_like(lengths)
++            offsets = torch.full_like(offsets, int(_pin_idx) if _pin_idx != "" else 0)
++        elif reason == "reset" and 0.0 < _pin_prob <= 1.0:
++            # training-time hook: FRESH per-env, per-reset draw. Applies ONLY at
++            # episode reset; clip-overflow chaining keeps the original uniform
++            # sampling. Nothing latched across resets.
++            mask = torch.rand(len(env_ids_t), device=self.device) < _pin_prob
++            offsets = torch.where(mask, torch.zeros_like(offsets), offsets)
++            effective_skip = torch.where(mask, torch.zeros_like(effective_skip), effective_skip)
+         self.time_steps[env_ids_t] = starts + effective_skip + offsets
+ 
+         # The parent resets the robot to the reference at these start frames.
+-        super()._resample_command(env_ids)
++        # pin_prob_applied tells the parent this layer already drew the per-env
++        # reset pin, so it must not draw a second time (the old double 25%).
++        super()._resample_command(env_ids, reason=reason, pin_prob_applied=reason == "reset")
++        self._record_resample_stats(env_ids_t, motion_ids, reason)
+ 
+         # Determine which object type each env now needs.
+         needed = self.motion.motion_object_type_ids[motion_ids]
+@@ -1127,6 +1223,43 @@ class MotionCommandObjectTerrain(MotionCommand):
+                     env_ids=active_ids,
+                 )
+ 
++    def set_start_distribution(self, dist):
++        """Weights of the start bins under MOTION_START_SAMPLING=return, one per bin of the clip timeline (R26)."""
++        self._start_dist = dist.detach().clone().to(self.device)
++
++    def _record_resample_stats(self, env_ids_t, motion_ids, reason):
++        """Optional run ledger: per-reason totals, forced-zero counts, start-frame histogram.
++
++        Enabled by pointing MOTION_RESAMPLE_STATS at a writable JSON path. Written
++        every 200 calls (Kit shutdown is not guaranteed to run atexit) and at exit.
++        Off by default (no env var -> one early-out comparison).
++        """
++        path = os.environ.get("MOTION_RESAMPLE_STATS", "")
++        if not path:
++            return
++
++        def _dump():
++            import json
++            tmp = path + ".tmp"
++            with open(tmp, "w") as f:
++                json.dump(st, f, indent=1, sort_keys=True)
++            os.replace(tmp, path)
++
++        st = getattr(self, "_resample_stats", None)
++        if st is None:
++            import atexit
++            st = self._resample_stats = {"calls": 0}
++            atexit.register(_dump)
++        rel = (self.time_steps[env_ids_t] - self.motion.motion_start_indices[motion_ids]).tolist()
++        b = st.setdefault(reason, {"count": 0, "pinned_zero": 0, "start_hist": {}})
++        b["count"] += len(rel)
++        b["pinned_zero"] += sum(1 for r in rel if r == 0)
++        for r in rel:
++            b["start_hist"][str(r)] = b["start_hist"].get(str(r), 0) + 1
++        st["calls"] += 1
++        if st["calls"] % 200 == 0:
++            _dump()
++
+ 
+ @configclass
+ class MotionCommandObjectTerrainCfg(MotionCommandCfg):

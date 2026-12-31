@@ -1,0 +1,57 @@
+# Generator real-data smoke: single qualified episode 10000 (renders/qual02_mj/dataset).
+# Derived from qwen3_5_2b_dit_vision_frozen.yaml. NPU-safe deltas: fp32 VLM dtype,
+# vlm_gpu_preprocess off (>8-dim copy op unsupported on NPU), local dataset with
+# streaming off, cache_frames on (1 episode fits RAM), tiny batch/epochs.
+# Run with: train.py --config this.yaml --device npu:0 --train-episodes 10000
+#           --val-episodes "" --eval-every 0
+experiment_name: "halo_eq3t"
+seed: 42
+device: "npu:0"
+
+data:
+  data_dir: "/data/halo/diag/vla2/farm5k/stage/data/d1000/dataset"
+  image_size: [224, 224]
+  trajectory_length: 150
+  train_split: 0.9
+  batch_size: 16
+  num_workers: 4
+  pin_memory: false
+  normalize_motion: true
+  cache_frames: true
+  streaming_chunk_size: 0
+  cold_start_augment: true
+  frames_mmap: true
+  quat_sign_canon: true
+  cache_dir: "/data/halo/diag/gen_smoke_cache"
+
+model:
+  vlm_backbone: "qwen3.5-2b"
+  vlm_frozen: true
+  vlm_dtype: "float32"
+  vlm_vision_trainable: false
+  cond_pos_embed: true
+  max_cond_tokens: 96
+  vlm_gpu_preprocess: false
+  num_inference_steps: 15
+  hidden_dim: 512
+  num_decoder_layers: 8
+  num_heads: 8
+  dropout: 0.1
+  trajectory_length: 150
+  output_dim: 36
+  inpaint_prev_chunk: true
+  prev_chunk_frames: 15
+
+training:
+  num_epochs: 400
+  max_updates: 16200
+  accumulation_steps: 1
+  learning_rate: 0.001
+  vlm_lr: 0.00001
+  weight_decay: 0.01
+  betas: [0.9, 0.999]
+  max_grad_norm: 1.0
+  snapshot_updates: [5400, 10800]
+  checkpoint_dir: "/data/halo/diag/vla2/sync5k/runs/d1000_sync"
+  checkpoint_every: 1000000
+  eval_every: 0
