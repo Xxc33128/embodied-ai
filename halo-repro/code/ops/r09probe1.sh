@@ -1,0 +1,5 @@
+#!/bin/bash
+cd /data/halo/halo-repo/tracker
+export MOTION_PIN_START_FRAME=1
+OMNI_KIT_ACCEPT_EULA=YES /data/envs/halo-tracker/bin/python training/scripts/rsl_rl/play.py --task Halo-MotionTracking-Robot_Terrain-PreRL-Play --num_envs 1 --seed 5 --checkpoint logs/rsl_rl/motion_tracking_scene_prerl/2026-11-20_10-19-06_labsofa_c1000/model_499.pt --motion_data_folder data/g1_processed/robot-terrain/labsofa --video_length 400 --eval_json /data/halo/diag/play_ab/r09_c1000_probe.json > /data/halo/diag/play_ab/r09_c1000_probe.log 2>&1
+echo RC=$?

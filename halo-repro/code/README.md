@@ -6,7 +6,7 @@
 |---|---|---|---|
 | 对上游 14 个文件的修改 | [`patches/0001-generator-datagen-tracker-changes.patch`](patches/0001-generator-datagen-tracker-changes.patch) | 工作树相对 `35d8334` 的 `git diff`，+1,511 / −70 行 | 120 KB |
 | 新增的 10 个源码文件 | [`src/`](src/) | 整份收录，保持仓库里的相对路径；[`src/MANIFEST`](src/MANIFEST) 记两份 SHA-256 | 188 KB |
-| 复现要用的入口脚本 | [`ops/`](ops/) | 223 个脚本的**脱敏副本**（§10），另加 [`host_roles.sh`](ops/host_roles.sh)、[`hosts.env.example`](ops/hosts.env.example) | 1.5 MB |
+| 复现要用的入口脚本 | [`ops/`](ops/) | 275 个脚本的**脱敏副本**（§7 说收了哪些，§10 说和原件差在哪），另加 [`host_roles.sh`](ops/host_roles.sh)、[`hosts.env.example`](ops/hosts.env.example) 和清单 [`MANIFEST`](ops/MANIFEST) | 1.25 MB |
 
 另有三个配置在 [`configs/`](configs/)（§8）。**逐字节和机器上一样的原件**在每台机器的 `/data/halo/halo-repo`（工作树）和 `/data/halo/ops`（脚本全量，含没进这里的被取代版本和诊断脚本），以及共享盘上的代码快照（§1）。在机器上做事用原件，读这份公开副本就够了。
 
@@ -16,7 +16,7 @@
 
 | 路径 | 内容 |
 |---|---|
-| `/data/halo/halo-repo/` | 上游 `35d8334` 加本地改动和新源码。操作机上是补丁加 `src/` 的结果，两台 T4 上的 tracker 源码与它相同；**NPU 上是较早的一份拷贝**（没有 `.git`，见 §9） |
+| `/data/halo/halo-repo/` | 上游 `35d8334` 加本地改动和新源码。操作机上是补丁加 `src/` 的结果。两台 T4 上的 tracker 源码与它逐字节相同（补丁后的三个文件、新增的五个都在），`datagen/` 只差动作生成入口——那里是上游原版，T4 上用不到；**NPU 上是较早的一份拷贝**（没有 `.git`，见 §9） |
 | `/data/halo/ops/` | 我们的脚本：每条线的入口脚本、被取代的旧版本、诊断脚本 |
 | `/data/halo/envs/`、`/data/halo/opt/` | 环境与第三方件（[05](../05-环境与操作.md)） |
 | `/data/halo/data/`、`/data/halo/diag/` | 数据与运行目录（[01](../01-数据与产物在哪.md)） |
@@ -125,7 +125,7 @@ git apply <本目录>/patches/0001-generator-datagen-tracker-changes.patch
 
 ## 7. 入口脚本
 
-[`ops/`](ops/) 只收复现要用的：每条线最终配方的入口和它们调到的东西，外加几个在机器上常驻、需要知道怎么停的。分法和各线的“一步步复现”对应：
+[`ops/`](ops/) 收的是复现要用的：每条线最终配方的入口和它们调到的东西，外加几个在机器上常驻、需要知道怎么停的。分法和各线的“一步步复现”对应：
 
 | 组 | 主要入口 | 看哪 |
 |---|---|---|
@@ -149,6 +149,18 @@ git apply <本目录>/patches/0001-generator-datagen-tracker-changes.patch
 ```
 
 在机器上核对没改名的原件用第三列（`awk '{print $3 "  /data/halo/ops/" $2}' MANIFEST | sha256sum -c --ignore-missing`）；改名过的 13 个按原名另查。
+
+**275 个是怎么来的**（12-31 拿共享盘快照里两台 T4 的 `/data/halo/ops` 逐文件对过，§9）：
+
+- 按上表挑出的入口 223 个。
+- 入口脚本调到、第一版漏收的 31 个：扩量的看护、审计与释放（`vla2_gen_audit*`、`vla2_gen_fixup.sh`、`vla2_gen_slot2.sh`、`vla2_release_loop.sh`、`vla2_render_scene.sh`、`vla2_room_release.py`、`vla2_room_verify.py`、`vla2_test_gids.py`、`vla_watch.*`、`vla2_watch.*`、`vla_scale_cfg.py`），R22、R25 的看护与读数（`r22_watch.*`、`r25_cfg.py`、`r25_eval.py`、`r25_train.sh`、`r25_used.py`、`r25_watch.py`、`perf_eq_report.py`），R27 的看护与槽位（`r27_monitor.sh`、`r27_slot.sh`、`r27_watch.*`），房间（`scene_share.sh`、`scene_shard_queue.sh`、`scene_shard_queue2.sh`），和读环境标定记录的 `t4_env_ladder_parse.py`。第一版漏了它们，照公开副本部署到一套新机器上时，调用它们的入口会找不到文件。
+- 只在两台 T4 上才有的 21 个早期脚本：R01–R14 的 tracker 训练、回放、探针（`tier1.sh`–`tier3.sh`、`lafan_train.sh`、`c500_eval.sh`、`c1000_evals.sh`、`c2000_evals.sh`、`play_*.sh`、`r08play.sh`、`r09probe*.sh`、`r11contrast.sh`、`r12pair.sh`、`r13terr.sh`、`r14arms.sh`、`r14evals.sh`、`f0diag.sh`）和 12-02 那一版 `scene_shard_stop2.sh`。操作机上没有它们的副本，文档和别的脚本也都不引用；收进来只是为了留一份。
+
+**没收的**，原件都在共享盘快照的 `machines/gpu-a/`、`machines/gpu-b/` 里（[01](../01-数据与产物在哪.md) §9）：
+
+- 被后来的轮次取代的实验脚本 27 个，两台 T4 上都有，和操作机 `ops/` 里的相同：R15–R26 的训练臂、回放、读数（`r15arm.sh`、`r19_*.sh`、`r25_*_t4*.sh`、`r26_*.sh`、`joint_deviation_*.py`、`resample_check.py`、`terrain_align_audit.py`、`vram_calib.sh`、`abtest/`、`scene_ab_test.sh`、`scene_gen_gpu_only.py`、`scene_snapshot.sh`）。复现用不到它们；各轮做了什么见 [04](../04-Tracker训练.md)。
+- GPU-B 上六个脚本是 12-01、12-02 的旧版（§9），GPU-A 上的旧版 `scene_shard_queue.sh`，几份备份（`blender_util.py.official`、`scene_shard_stop.sh.broken-signals-own-group`、`__pycache__/`），两台都有的 `r26_wm.py`（12-30 20:46 的版本，操作机上是 21:09 的），GPU-A 上 `ops/r27_eval.py` 的一份早期版本（12-01，和 `tracker/` 里的差 33 行；入口脚本调的都是 `tracker/` 里的）。
+- `sync5k_curve/d5000_s42_updates.csv`：1.4 MB 的逐步数据表，`sync5k_plot_curve.py` 默认读它。它是结果不是脚本，所以没进公开仓；在操作机的 `ops/sync5k_curve/`、共享盘的 `diag/vla2/sync5k/validation/curves/` 和快照的 `local/ops_rest.tar.gz` 里。画曲线时把它当第一个参数传给脚本。
 
 ## 8. 配置
 
@@ -176,9 +188,23 @@ git apply <本目录>/patches/0001-generator-datagen-tracker-changes.patch
 
 所以**本目录的 generator 代码比正式同步训练实际运行的多一处停止修复**（03 §5 的 12-08 14:49 事故之后加的：各 rank 在同一步停下、各存一份 rank 文件）。它不改变数值，但没有再跑过一次 6,000 步来对照。
 
+**两台 T4 上的代码和这里的关系**（12-31，拿快照 `machines/gpu-a/`、`machines/gpu-b/` 里的源码和 `/data/halo/ops` 逐文件算 SHA-256 对照；T4 上的步骤没有照着文档重跑）：
+
+| | GPU-A | GPU-B |
+|---|---|---|
+| `tracker/` 源码 | 96 个文件与补丁后的工作树逐字节相同；另有装环境时生成的 4 个 `egg-info` 文件。比 GPU-B 多出的 43 个是上游的部署代码（`deploy/`、`deploy_cpp/` 等），没有用过 | 53 个文件逐字节相同；另有 4 个 `egg-info` 文件 |
+| `datagen/` | 107 个文件里 106 个相同；`motion_gen/generate_sit_traj.py` 是上游原版（动作生成在 NPU 上做） | 同 GPU-A |
+| `generator/` | 上游原版，只有 `data/dataset.py` 是第三个版本；generator 没有在 T4 上跑过 | 没有这个目录 |
+| `/data/halo/ops` 的脚本 | 共 110 个：77 个在这里（原件的 SHA-256 与 `MANIFEST` 第三列相同），27 个是被取代的实验脚本（§7），5 个是备份和别的，1 个是旧版 `scene_shard_queue.sh` | 共 86 个：53 个在这里，24 个是被取代的实验脚本，6 个是旧版，3 个是备份和别的 |
+
+所以 **tracker 这条线在 T4 上跑过的源码和最终配方要用的脚本，这里都有**。GPU-B 上那六个旧版分两类：
+
+- `r27_driver.sh`、`r27_eval_run.sh`、`r27_final.sh` 是 12-01 的版本。驱动只在 GPU-A 上跑，GPU-B 上这三份没人用；这里收的是 GPU-A 上后来的版本（任务各自编号、状态文件换了路径、停进程改走 `r27_tree.sh`）。
+- `scene_shard_queue.sh`、`scene_shard_stop.sh`、`scene_share.sh` 是 12-02 的版本，GPU-B 出房间用的是它自己这三份。这里收的是后来只更新到 GPU-A 的版本：`scene_shard_stop.sh` 改成按进程逐个发信号（第一版会把自己所在的进程组也发到，把 ssh 会话切断），`scene_shard_queue.sh` 认分片进程的方式变了，`scene_share.sh` 多了打包循环。
+
 ## 10. 公开副本和原件差在哪
 
-`ops/` 里的 223 个文件是对机器上的原件做了下面这些改动得到的，别的一字未动：
+`ops/` 里的 275 个文件是对机器上的原件做了下面这些改动得到的，别的一字未动：
 
 1. 注释和文档说明里的主机别名换成角色名。
 2. 代码里的别名换成 §2 的变量，脚本开头加一行取值。
