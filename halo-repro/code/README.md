@@ -16,7 +16,7 @@
 
 | 路径 | 内容 |
 |---|---|
-| `/data/halo/halo-repo/` | 上游 `35d8334` 加本地改动和新源码（就是补丁加 `src/` 的结果） |
+| `/data/halo/halo-repo/` | 上游 `35d8334` 加本地改动和新源码。操作机上是补丁加 `src/` 的结果，两台 T4 上的 tracker 源码与它相同；**NPU 上是较早的一份拷贝**（没有 `.git`，见 §9） |
 | `/data/halo/ops/` | 我们的脚本：每条线的入口脚本、被取代的旧版本、诊断脚本 |
 | `/data/halo/envs/`、`/data/halo/opt/` | 环境与第三方件（[05](../05-环境与操作.md)） |
 | `/data/halo/data/`、`/data/halo/diag/` | 数据与运行目录（[01](../01-数据与产物在哪.md)） |
@@ -169,8 +169,10 @@ git apply <本目录>/patches/0001-generator-datagen-tracker-changes.patch
 | 动作生成（各批） | NPU 工作树的 `datagen/motion_gen/generate_sit_traj.py` | 与补丁后的文件逐字节相同 |
 | R22 单卡配方、第二批单卡臂（12-03 以前） | 当时 NPU 工作树的 `generator/`：`train.py`、`trainer.py`、`mirror_augment.py` 是较早的版本 | **和补丁不同**。补丁是后来的版本（加了同步训练要的预算、快照、记录）。当时的版本还在 NPU 工作树里，进代码快照 |
 | R22 的判决评估、十房评估 | `ops/r22_eval.py`、`ops/vla_eval.py`、`eq3t.yaml` 与 `motion_generator.py`、`dataset.py`、`traj_extract.py`、`transforms.py` | 指纹与台账记的评估代码指纹一致（03 §4）；这四个源码文件与补丁后的相同 |
-| 第二批嵌套集的正式同步训练（6,000 步） | 共享盘 `/data/halo/diag/vla2/sync5k/code_prev_20261208_2057_stopfix/generator` 那一份（`sync_trainer.py` `45c017a4…`）：停止修复**之前**的版本 | 本目录的 `sync_trainer.py` 是停止修复之后的版本（`057d063b…`，12-08 20:57 部署到 `sync5k/code/generator`，12-30 实查与工作树逐字节相同）；此后没有再跑过正式训练 |
+| 第二批嵌套集的正式同步训练（6,000 步） | 共享盘 `/data/halo/diag/vla2/sync5k/code_prev_20261208_2057_stopfix/training/`（这个目录里只有 `training/`）那一份的 `sync_trainer.py`（`45c017a4…`）：停止修复**之前**的版本 | 本目录的 `sync_trainer.py` 是停止修复之后的版本（`057d063b…`，12-08 20:57 部署到 `sync5k/code/generator`，12-30 实查与工作树逐字节相同）；此后没有再跑过正式训练 |
 | Tracker R23–R27 | 两台 T4 工作树的 `tracker/`（9 个源码文件） | 与补丁后的逐字节相同 |
+
+**NPU 工作树和补丁差在哪**（12-31 逐文件核对，24 个文件）：相同的 9 个——动作生成入口、`generator/` 的配置与数据管线（`config.py`、`dataset.py`、`traj_extract.py`、`transforms.py`、`r16_views.py`）、`motion_generator.py`、`eval_openloop.py`、`flow_matching.py`；旧版 7 个——`generator/` 的 `train.py`、`trainer.py`、`mirror_augment.py`，`datagen/scene_gen/blender_util.py`，和 tracker 的 `play.py`、`train.py`、`commands.py`（tracker 在 NPU 上用不到）；不在的 8 个——同步训练的 `sync_order.py`、`train_sync.py`、`sync_trainer.py`（只在 `sync5k/code/generator` 里）和 tracker 的五个新增脚本。
 
 所以**本目录的 generator 代码比正式同步训练实际运行的多一处停止修复**（03 §5 的 12-08 14:49 事故之后加的：各 rank 在同一步停下、各存一份 rank 文件）。它不改变数值，但没有再跑过一次 6,000 步来对照。
 

@@ -134,7 +134,7 @@ v10 按类别（方向）：左明显 0.9967 → 0.9994，右明显 0.9985 → 0
 1. **部署作业代码**：同步训练跑的是 `S/code/generator` 这份副本，不是工作树；`train_sync.py` 的 `CODE_FILES` 给 13 个决定结果的文件算 SHA-256（台账记的指纹 `8d516b3065bf`）。
 2. **准备**（一次，在所有 rank 之前）：`docker exec -w <代码根> halo-npu /data/halo/envs/gen-venv/bin/python /data/halo/ops/sync5k_prep.py <配置 yaml> <prep 目录>`，写出 `pool.json`（训练 episode 和每个窗口的键，带 SHA）和 `normalizer.pt`（只在训练池上拟合）。d5000 的 prep 用了 1,467 秒。
 3. **隧道**：`SYNC5K_PEER=<对端的局域网地址> ops/sync5k_crossnet.sh start` 逐台拉起（两台 NPU 之间，见 [05](05-环境与操作.md) §5）；网段和容器在隧道上的地址 `CROSSNET_SUBNET`、`SYNC5K_CROSS_IP` 取自环境（[code/README](code/README.md) §2）。
-4. **起跑**：`ops/sync5k_formal.sh start [STOP_AFTER]`，第二台 NPU 节点的隧道地址放在环境变量 `A5_ADDR` 里。`start1 K` / `start2 K` 指定一节点或两节点、每卡 K 个 rank；不带 K 时守护进程 `ops/sync5k_supervisor.sh` 在卡空出来时自动扩布局（`best_k`、`best_k2` 是验证过的布局）。`SYNC5K_DRY=1` 只打印命令。一个节点：`ops/sync5k_node_status.sh`。
+4. **起跑**：`ops/sync5k_formal.sh start [STOP_AFTER]`，第二台 NPU 节点的隧道地址放在环境变量 `A5_ADDR` 里。`start1 K` / `start2 K` 指定一节点或两节点、每卡 K 个 rank（**`start1` 默认在另一台上起**，只有 NPU-A 一台时加 `SYNC5K_NODE=here`；开跑前 `ops/sync5k_cards.sh` 应不是 `8 0`）；不带 K 时守护进程 `ops/sync5k_supervisor.sh` 在卡空出来时自动扩布局（`best_k`、`best_k2` 是验证过的布局）。`SYNC5K_DRY=1` 只打印命令。一个节点：`ops/sync5k_node_status.sh`。
 5. **里程碑读数**：`ops/sync5k_readout.sh`（在开发集 v3 上评当时的权重）。
 6. **收尾链**：`A5_ADDR=… setsid nohup bash ops/sync5k_final.sh [步数，默认 6000]`——等预算 → 十房评估拆到 16 张卡（`sync5k_eval_shard.sh`，每片 69–70 条、约 17 分钟）→ 对照 → 拼片（`sync5k_final_pieces.py`）→ 恢复件检查 → 报告（`sync5k_final_report.py`）。
 7. **从 6,001 步续训**（12-09 在两台 16 卡上空跑验证过，没消耗更新）：
