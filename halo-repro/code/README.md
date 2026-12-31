@@ -156,6 +156,12 @@ git apply <本目录>/patches/0001-generator-datagen-tracker-changes.patch
 - 入口脚本调到、第一版漏收的 31 个：扩量的看护、审计与释放（`vla2_gen_audit*`、`vla2_gen_fixup.sh`、`vla2_gen_slot2.sh`、`vla2_release_loop.sh`、`vla2_render_scene.sh`、`vla2_room_release.py`、`vla2_room_verify.py`、`vla2_test_gids.py`、`vla_watch.*`、`vla2_watch.*`、`vla_scale_cfg.py`），R22、R25 的看护与读数（`r22_watch.*`、`r25_cfg.py`、`r25_eval.py`、`r25_train.sh`、`r25_used.py`、`r25_watch.py`、`perf_eq_report.py`），R27 的看护与槽位（`r27_monitor.sh`、`r27_slot.sh`、`r27_watch.*`），房间（`scene_share.sh`、`scene_shard_queue.sh`、`scene_shard_queue2.sh`），和读环境标定记录的 `t4_env_ladder_parse.py`。第一版漏了它们，照公开副本部署到一套新机器上时，调用它们的入口会找不到文件。
 - 只在两台 T4 上才有的 21 个早期脚本：R01–R14 的 tracker 训练、回放、探针（`tier1.sh`–`tier3.sh`、`lafan_train.sh`、`c500_eval.sh`、`c1000_evals.sh`、`c2000_evals.sh`、`play_*.sh`、`r08play.sh`、`r09probe*.sh`、`r11contrast.sh`、`r12pair.sh`、`r13terr.sh`、`r14arms.sh`、`r14evals.sh`、`f0diag.sh`）和 12-02 那一版 `scene_shard_stop2.sh`。操作机上没有它们的副本，文档和别的脚本也都不引用；收进来只是为了留一份。
 
+**公开的脚本之间核过两遍**（12-31）。一遍按路径和文件名找引用；另一遍不靠写死的模式：把四棵脚本目录（操作机 2,228 个文件、NPU 375 个、GPU-A 109 个、GPU-B 85 个）里没公开的文件，逐个拿文件名在 275 个脚本的全文里搜。结果：
+
+- 没有哪个公开脚本调到没公开的脚本。唯一的命中是 `vla2_gen_chunk.sh` 的注释里提到被它取代的 `vla2_gen_one.sh`。
+- 脚本之间传的清单都是公开脚本自己写的：`r27_split.py` 写 `split.json`、`dev_list.txt`、`test_list.txt`，`r22b_manifest.py` 写 `manifest_b2.json`，`vla_playback_select.py` 写 `selection.json`、`metrics.json`，`batch2_ids.txt` 出自 `r22b_select.py` 的输出。其余被提到的是运行记录和状态文件。
+- 从别的目录读的配置只有 `/data/halo/diag/r20/cfg/h3_m_t0_s42.yaml`（`vla_mirror_test.py`、`vla_scale_cfg.py`、`vla2_scale_cfg.py`、`r25_cfg.py` 读它）。它和 `ops/r22_recipe/r21_recipe.yaml` 逐字节相同；换到一套新机器时把它拷到那个路径。
+
 **没收的**，原件都在共享盘快照的 `machines/gpu-a/`、`machines/gpu-b/` 里（[01](../01-数据与产物在哪.md) §9）：
 
 - 被后来的轮次取代的实验脚本 27 个，两台 T4 上都有，和操作机 `ops/` 里的相同：R15–R26 的训练臂、回放、读数（`r15arm.sh`、`r19_*.sh`、`r25_*_t4*.sh`、`r26_*.sh`、`joint_deviation_*.py`、`resample_check.py`、`terrain_align_audit.py`、`vram_calib.sh`、`abtest/`、`scene_ab_test.sh`、`scene_gen_gpu_only.py`、`scene_snapshot.sh`）。复现用不到它们；各轮做了什么见 [04](../04-Tracker训练.md)。
@@ -187,6 +193,8 @@ git apply <本目录>/patches/0001-generator-datagen-tracker-changes.patch
 **NPU 工作树和补丁差在哪**（12-31 逐文件核对，24 个文件）：相同的 9 个——动作生成入口、`generator/` 的配置与数据管线（`config.py`、`dataset.py`、`traj_extract.py`、`transforms.py`、`r16_views.py`）、`motion_generator.py`、`eval_openloop.py`、`flow_matching.py`；旧版 7 个——`generator/` 的 `train.py`、`trainer.py`、`mirror_augment.py`，`datagen/scene_gen/blender_util.py`，和 tracker 的 `play.py`、`train.py`、`commands.py`（tracker 在 NPU 上用不到）；不在的 8 个——同步训练的 `sync_order.py`、`train_sync.py`、`sync_trainer.py`（只在 `sync5k/code/generator` 里）和 tracker 的五个新增脚本。
 
 所以**本目录的 generator 代码比正式同步训练实际运行的多一处停止修复**（03 §5 的 12-08 14:49 事故之后加的：各 rank 在同一步停下、各存一份 rank 文件）。它不改变数值，但没有再跑过一次 6,000 步来对照。
+
+**单卡配方的那五个权重也是旧版跑出来的**（12-31 量过，快照 `machines/npu/` 里的 NPU 工作树）：`generator/` 的三个文件和本目录差约五十行。`train.py` 多了 HCCL 初始化、设备写作 `npu:<号>` 和 `npu.manual_seed_all(seed)`；`trainer.py` 多了“一卡多 rank 时不包 DDP”的开关；`mirror_augment.py` 是同一条规则的重新整理。看起来只有随机种子那一行会影响单卡的结果，新旧两版在单卡上没有对跑过（推断）。旧版只在 NPU 工作树和快照里，没有进公开仓。
 
 **两台 T4 上的代码和这里的关系**（12-31，拿快照 `machines/gpu-a/`、`machines/gpu-b/` 里的源码和 `/data/halo/ops` 逐文件算 SHA-256 对照；T4 上的步骤没有照着文档重跑）：
 
